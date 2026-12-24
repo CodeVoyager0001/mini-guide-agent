@@ -1,0 +1,124 @@
+import json
+import logging
+import secrets
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .config import settings
+from .db import Base, SessionLocal, engine
+from .routers import agent_routes, auth_routes, cart_routes, product_routes
+from .seed import seed
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger("mini_agent")
+
+
+class RateLimiter:
+    """固定窗口限流：单进程内存实现，生产多实例应换 Redis。"""
+
+    def __init__(self, limit: int, window_seconds: float = 60.0):
+        self.limit = limit
+        self.window = window_seconds
+        self._buckets: dict[str, tuple[int, float]] = {}
+
+    def allow(self, key: str) -> bool:
+        now = time.time()
+        count, started = self._buckets.get(key, (0, now))
+        if now - started > self.window:
+            self._buckets[key] = (1, now)
+            return True
+        if count >= self.limit:
+            return False
+        self._buckets[key] = (count + 1, started)
+        return True
+
+
+rate_limiter = RateLimiter(settings.rate_limit_per_minute)
+
+
+def error_response(status: int, code: str, message: str, request_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        content={"code": code, "message": message, "request_id": request_id},
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(engine)
+    if settings.seed_on_start:
+        with SessionLocal() as db:
+            seed(db)
+    yield
+
+
+app = FastAPI(title="Mini Agent Shop", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def request_pipeline(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or secrets.token_hex(12)
+    request.state.request_id = request_id
+
+    if request.method in {"POST", "PUT", "PATCH"}:
+        length = request.headers.get("Content-Length")
+        if length and length.isdigit() and int(length) > settings.body_limit_bytes:
+            return error_response(413, "payload_too_large", "请求体超过大小限制", request_id)
+
+    path = request.url.path
+    if request.method != "OPTIONS" and path != "/api/v1/health" and not path.startswith("/api/v1/eval/"):
+        key = request.headers.get("Authorization") or (request.client.host if request.client else "unknown")
+        if not rate_limiter.allow(key):
+            return error_response(429, "rate_limited", "请求过于频繁，请稍后再试", request_id)
+
+    started = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    logger.info(json.dumps({
+        "event": "http_request",
+        "request_id": request_id,
+        "method": request.method,
+        "path": path,
+        "status": response.status_code,
+        "duration_ms": duration_ms,
+        "client_ip": request.client.host if request.client else "",
+    }))
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+# CORS 最后添加 → 位于最外层，401/429 等错误响应也带跨域头
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    detail = exc.detail
+    if isinstance(detail, dict) and "code" in detail:
+        code, message = detail.get("code", "error"), detail.get("message", "")
+    else:
+        code, message = "http_error", str(detail)
+    return error_response(exc.status_code, code, message, getattr(request.state, "request_id", ""))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return error_response(400, "bad_request", "请求参数不合法", getattr(request.state, "request_id", ""))
+
+
+app.include_router(auth_routes.router)
+app.include_router(product_routes.router)
+app.include_router(cart_routes.router)
+app.include_router(agent_routes.router)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app.main:app", host="127.0.0.1", port=settings.api_port)
