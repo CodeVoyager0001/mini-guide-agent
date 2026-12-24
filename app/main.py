@@ -11,8 +11,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import settings
-from .db import Base, SessionLocal, engine
-from .routers import agent_routes, auth_routes, cart_routes, product_routes
+from .db import Base, SessionLocal, engine, ensure_schema
+from .routers import admin_routes, agent_routes, auth_routes, cart_routes, product_routes
 from .seed import seed
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -52,6 +52,7 @@ def error_response(status: int, code: str, message: str, request_id: str) -> JSO
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
+    ensure_schema()
     if settings.seed_on_start:
         with SessionLocal() as db:
             seed(db)
@@ -116,6 +117,7 @@ app.include_router(auth_routes.router)
 app.include_router(product_routes.router)
 app.include_router(cart_routes.router)
 app.include_router(agent_routes.router)
+app.include_router(admin_routes.router)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,14 @@ def find_product_in_text(db: Session, text: str) -> Product | None:
     return best
 
 
+def get_product_entity(db: Session, product_id: str) -> Product | None:
+    """按 ID 取可用商品实体（多轮记忆里用序号还原商品时使用）。"""
+    product = db.get(Product, product_id)
+    if not product or product.status != "active":
+        return None
+    return product
+
+
 def add_to_cart(db: Session, *, account_id: str, product_id: str, quantity: int = 1) -> ToolResult:
     product = db.get(Product, product_id)
     if not product or product.status != "active":

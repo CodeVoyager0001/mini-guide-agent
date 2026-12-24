@@ -86,6 +86,15 @@ def main() -> int:
         {"client_message_id": "e2e-guide-1", "content": "帮我找一双适合夏天通勤的运动鞋，500 元以内"},
     )
     print("[9] duplicate guard:", " -> ".join(duplicate_events), "|", duplicate_text[:40])
+
+    knowledge_events, knowledge_text, knowledge_run = stream(
+        f"/api/v1/agent/sessions/{session_id}/messages:stream", token,
+        {"client_message_id": "e2e-knowledge-1", "content": "运动鞋尺码怎么选？"},
+    )
+    print("[10] knowledge SSE events:", " -> ".join(knowledge_events))
+    print("     answer:", knowledge_text.replace("\n", " | ")[:160])
+    knowledge_trace = call("GET", f"/api/v1/agent/runs/{knowledge_run}/trace", token)
+    print("     trace:", " -> ".join(f"{item['stage']}.{item['event_type']}" for item in knowledge_trace["items"]))
     return 0
 
 

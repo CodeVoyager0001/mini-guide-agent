@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..agent import llm
 from ..agent.tools import product_dict
 from ..db import get_db
 from ..errors import api_error
@@ -12,7 +13,7 @@ router = APIRouter(tags=["catalog"])
 
 @router.get("/api/v1/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "llm": llm.enabled()}
 
 
 @router.get("/api/v1/categories")

@@ -1,0 +1,24 @@
+{"query": "推荐一款拍照好的手机，预算3000以内", "intent": "guide", "category_name": "手机数码", "budget": 3000}
+{"query": "帮我找双适合夏天通勤的运动鞋", "intent": "guide", "category_name": "运动鞋服", "budget": null}
+{"query": "500元以内的面霜", "intent": "guide", "category_name": "护肤美妆", "budget": 500}
+{"query": "想买个轻一点的跑步鞋", "intent": "guide", "category_name": "运动鞋服", "budget": null}
+{"query": "推荐手机", "intent": "guide", "category_name": "手机数码", "budget": null}
+{"query": "有没有适合敏感肌的面霜", "intent": "guide", "category_name": "护肤美妆", "budget": null}
+{"query": "把轻语 Run 3 加入购物车", "intent": "add_to_cart", "category_name": null, "budget": null}
+{"query": "帮我加购云步休闲鞋", "intent": "add_to_cart", "category_name": null, "budget": null}
+{"query": "运动鞋尺码怎么选", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "手机保修多久", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "支持退货吗", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "面霜怎么用", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "敏感肌能用吗", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "有发票吗", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "你好", "intent": "chit_chat", "category_name": null, "budget": null}
+{"query": "在吗", "intent": "chit_chat", "category_name": null, "budget": null}
+{"query": "谢谢", "intent": "chit_chat", "category_name": null, "budget": null}
+{"query": "今天天气怎么样", "intent": "chit_chat", "category_name": null, "budget": null}
+{"query": "预算500以内的耳机", "intent": "guide", "category_name": null, "budget": 500}
+{"query": "推荐一双软底通勤鞋，预算300", "intent": "guide", "category_name": "运动鞋服", "budget": 300}
+{"query": "这款手机保修吗", "intent": "knowledge_qa", "category_name": null, "budget": null}
+{"query": "帮我选个手机，不超过2000", "intent": "guide", "category_name": "手机数码", "budget": 2000}
+{"query": "把第一个加入购物车", "intent": "add_to_cart", "category_name": null, "budget": null}
+{"query": "这个多少钱", "intent": "chit_chat", "category_name": null, "budget": null}

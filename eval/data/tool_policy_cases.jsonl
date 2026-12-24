@@ -1,0 +1,10 @@
+{"intent": "guide", "tool": "search_products", "expected": true}
+{"intent": "guide", "tool": "get_product", "expected": true}
+{"intent": "guide", "tool": "search_knowledge", "expected": false}
+{"intent": "guide", "tool": "add_to_cart", "expected": false}
+{"intent": "knowledge_qa", "tool": "search_knowledge", "expected": true}
+{"intent": "knowledge_qa", "tool": "search_products", "expected": false}
+{"intent": "add_to_cart", "tool": "add_to_cart", "expected": true}
+{"intent": "add_to_cart", "tool": "search_knowledge", "expected": false}
+{"intent": "chit_chat", "tool": "search_products", "expected": false}
+{"intent": "unknown_x", "tool": "search_products", "expected": false}

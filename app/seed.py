@@ -3,7 +3,8 @@ from sqlalchemy.orm import Session
 
 from .auth import hash_password
 from .db import new_id
-from .models import Account, Category, Product
+from .models import Account, Category, KnowledgeChunk, KnowledgeDoc, Product
+from .rag.splitter import split_document
 
 SEED_PRODUCTS = [
     {
@@ -62,8 +63,43 @@ SEED_PRODUCTS = [
     },
 ]
 
+SEED_KNOWLEDGE = [
+    {
+        "title": "退换货政策",
+        "content": "未拆封商品支持 7 天无理由退货，运费由买家承担。已拆封的个人护理类商品不支持无理由退货。"
+                   "质量问题请在签收后 48 小时内联系商家并提供照片，可选择换货或退款。"
+                   "退款将在商家确认后 1-3 个工作日原路返回。",
+    },
+    {
+        "title": "运动鞋尺码选择指南",
+        "content": "运动鞋建议按脚长选择内长，正常脚型选正码；宽脚或高脚背建议选大半码。"
+                   "夏天通勤若搭配薄袜，可按正码购买。跑步鞋建议预留 0.5 码空间以免顶趾。"
+                   "拿不准时可咨询客服并提供脚长数据。",
+    },
+    {
+        "title": "敏感肌面霜使用说明",
+        "content": "敏感肌面霜首次使用前建议在耳后试用 24 小时。每日早晚洁面后取珍珠大小涂抹，避开眼周。"
+                   "如出现刺痛或泛红请立即停用并咨询医生。产品开封后建议 6 个月内用完。",
+    },
+    {
+        "title": "手机保修与售后",
+        "content": "手机自签收之日起享有一年官方保修，电池、充电器等配件保修 6 个月。"
+                   "人为损坏、进水不在保修范围内。保修期内出现非人为故障，可凭订单号到官方售后网点免费维修。",
+    },
+    {
+        "title": "发票开具说明",
+        "content": "支持电子发票，订单完成后 24 小时内可在订单详情页申请开具。"
+                   "发票抬头支持个人或公司，开具后发送至账户预留邮箱，重开需联系客服。",
+    },
+]
+
 
 def seed(db: Session) -> None:
+    seed_catalog(db)
+    seed_knowledge(db)
+
+
+def seed_catalog(db: Session) -> None:
     if db.execute(select(Account).limit(1)).first():
         return
 
@@ -94,4 +130,16 @@ def seed(db: Session) -> None:
             description=item["description"],
             selling_points=item["selling_points"],
         ))
+    db.commit()
+
+
+def seed_knowledge(db: Session) -> None:
+    if db.execute(select(KnowledgeDoc).limit(1)).first():
+        return
+    for item in SEED_KNOWLEDGE:
+        doc = KnowledgeDoc(id=new_id("kdoc"), title=item["title"], content=item["content"])
+        db.add(doc)
+        db.flush()
+        for seq, text in enumerate(split_document(item["content"])):
+            db.add(KnowledgeChunk(id=new_id("kchunk"), doc_id=doc.id, seq=seq, text=text))
     db.commit()

@@ -1,0 +1,83 @@
+"""OpenAI 兼容 Chat Completions 客户端（DashScope/Qwen）。
+
+设计取舍：
+- 只用标准库 urllib，保持零额外依赖（与参考项目 Go 版直接调 REST 同思路）
+- 没配置 API Key 时 enabled() 为 False，上层自动降级到规则/模板
+- chat_stream 消费上游 SSE，逐段产出文本，供下游再包成我们的 SSE 帧
+"""
+import json
+import urllib.error
+import urllib.request
+
+from ..config import settings
+
+
+def enabled() -> bool:
+    return bool(settings.ai_api_key)
+
+
+def _post_chat(payload: dict) -> dict:
+    request = urllib.request.Request(
+        f"{settings.ai_base_url}/chat/completions",
+        data=json.dumps(payload, ensure_ascii=True).encode(),
+        method="POST",
+    )
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Authorization", f"Bearer {settings.ai_api_key}")
+    with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _loads_json(content: str) -> dict:
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[len("json"):]
+    return json.loads(text)
+
+
+def chat_json(system: str, user: str, model: str | None = None) -> dict:
+    """要求模型输出 JSON 对象（意图路由用）。部分网关不支持 response_format，失败后重试。"""
+    base_payload = {
+        "model": model or settings.ai_small_model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0,
+    }
+    try:
+        data = _post_chat({**base_payload, "response_format": {"type": "json_object"}})
+    except urllib.error.HTTPError:
+        data = _post_chat(base_payload)
+    content = data["choices"][0]["message"]["content"]
+    return _loads_json(content)
+
+
+def chat_stream(system: str, user: str, model: str | None = None):
+    """逐段产出模型输出文本（上游流式）。异常由调用方捕获并降级。"""
+    payload = {
+        "model": model or settings.ai_large_model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0.4,
+        "stream": True,
+    }
+    request = urllib.request.Request(
+        f"{settings.ai_base_url}/chat/completions",
+        data=json.dumps(payload, ensure_ascii=True).encode(),
+        method="POST",
+    )
+    request.add_header("Content-Type", "application/json")
+    request.add_header("Authorization", f"Bearer {settings.ai_api_key}")
+    with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
+        for raw_line in response:
+            line = raw_line.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = line[len("data:"):].strip()
+            if chunk == "[DONE]":
+                break
+            try:
+                delta = json.loads(chunk)["choices"][0]["delta"].get("content")
+            except (KeyError, IndexError, json.JSONDecodeError):
+                continue
+            if delta:
+                yield delta

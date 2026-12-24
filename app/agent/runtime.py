@@ -1,13 +1,26 @@
 import json
 import time
+from dataclasses import asdict
 from typing import Iterator
 
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..db import new_id
 from ..models import AgentRun, AgentTraceEvent, Message
-from . import tools
+from ..rag import retriever
+from . import llm, memory, tool_policy, tools
 from .planner import Plan, decide
+
+GUIDE_SYSTEM_PROMPT = (
+    "你是「小猪小狗」电商导购助手。只依据用户问题里提供的商品资料回答，禁止编造不存在的商品或参数。"
+    "回答用简体中文、80 字以内：先给结论，再给一句推荐理由，最后给一句下一步建议。"
+)
+
+KNOWLEDGE_SYSTEM_PROMPT = (
+    "你是电商客服知识助手。只依据提供的资料片段回答，回答末尾注明来源标题；"
+    "资料不足时直接说明不知道，不要编造。"
+)
 
 
 def sse_frame(event: str, payload: dict) -> str:
@@ -42,15 +55,27 @@ def _thinking(run_id: str, step_id: str, title: str, status: str, order: int) ->
     })
 
 
-def _stream_text_and_end(db: Session, run: AgentRun, trace: TraceWriter, answer: str,
-                         blocks: list[dict], followups: list[str]) -> Iterator[str]:
-    for piece in chunk_text(answer):
-        yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": piece})
-        time.sleep(0.01)
+def _call_tool(trace: TraceWriter, intent: str, name: str, func, **kwargs):
+    """所有工具调用唯一入口：先过策略白名单，再执行，双写 trace。"""
+    if not tool_policy.is_allowed(intent, name):
+        trace.write("policy", "deny", tool=name, intent=intent)
+        raise RuntimeError(f"工具 {name} 不被意图 {intent} 允许")
+    trace.write("policy", "allow", tool=name, intent=intent)
+    return func(**kwargs)
 
+
+def _history_prompt(history: list[dict]) -> str:
+    if not history:
+        return ""
+    return f"对话历史（最近在前，JSON）：{json.dumps(history, ensure_ascii=False, separators=(',', ':'))}\n"
+
+
+def _persist_and_end(db: Session, run: AgentRun, trace: TraceWriter, answer: str,
+                     blocks: list[dict], followups: list[str], model: str) -> Iterator[str]:
     run.reply = answer
+    run.reply_blocks = blocks
     db.commit()
-    trace.write("answer", "final", length=len(answer))
+    trace.write("answer", "final", length=len(answer), model=model)
     db.add(Message(
         id=new_id("msg"), session_id=run.session_id, account_id=run.account_id,
         client_message_id=None, role="assistant", content=answer, run_id=run.id,
@@ -60,6 +85,38 @@ def _stream_text_and_end(db: Session, run: AgentRun, trace: TraceWriter, answer:
         "type": "message_end", "run_id": run.id, "content": answer,
         "blocks": blocks, "followups": followups,
     })
+
+
+def _stream_text_and_end(db: Session, run: AgentRun, trace: TraceWriter, answer: str,
+                         blocks: list[dict], followups: list[str]) -> Iterator[str]:
+    """模板回答路径（无模型 Key 时的兜底）：分块流式输出。"""
+    for piece in chunk_text(answer):
+        yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": piece})
+        time.sleep(0.01)
+    yield from _persist_and_end(db, run, trace, answer, blocks, followups, model="template")
+
+
+def _stream_answer(db: Session, run: AgentRun, trace: TraceWriter, *, system: str, user_prompt: str,
+                   fallback_answer: str, blocks: list[dict], followups: list[str]) -> Iterator[str]:
+    """回答路径：有 Key 走大模型流式生成；无 Key / 上游失败时降级模板。"""
+    if not llm.enabled():
+        yield from _stream_text_and_end(db, run, trace, fallback_answer, blocks, followups)
+        return
+
+    collected: list[str] = []
+    try:
+        for delta in llm.chat_stream(system, user_prompt):
+            collected.append(delta)
+            yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": delta})
+    except Exception as exc:  # noqa: BLE001
+        trace.write("answer", "llm_error", error=str(exc))
+        if not collected:
+            # 一个字都没流出：整段降级模板
+            yield from _stream_text_and_end(db, run, trace, fallback_answer, blocks, followups)
+            return
+
+    answer = "".join(collected).strip() or fallback_answer
+    yield from _persist_and_end(db, run, trace, answer, blocks, followups, model=settings.ai_large_model)
 
 
 def _compose_answer(plan: Plan, items: list[dict]) -> tuple[str, list[str]]:
@@ -84,12 +141,14 @@ def _compose_answer(plan: Plan, items: list[dict]) -> tuple[str, list[str]]:
     return "\n".join(lines), followups
 
 
-def _stream_guide(db: Session, run: AgentRun, plan: Plan, trace: TraceWriter) -> Iterator[str]:
+def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
+                  history: list[dict], trace: TraceWriter) -> Iterator[str]:
     # ReAct 第 1 步：检索商品
     yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在检索商品库"})
     yield _thinking(run.id, "tool.search_products", "检索商品库", "running", 2)
-    result = tools.search_products(
-        db, category_name=plan.category_name, keywords=plan.keywords, budget=plan.budget,
+    result = _call_tool(
+        trace, plan.intent, "search_products", tools.search_products,
+        db=db, category_name=plan.category_name, keywords=plan.keywords, budget=plan.budget,
     )
     trace.write("tool", "tool_call", tool="search_products",
                 args={"category": plan.category_name, "keywords": plan.keywords, "budget": plan.budget})
@@ -101,33 +160,91 @@ def _stream_guide(db: Session, run: AgentRun, plan: Plan, trace: TraceWriter) ->
     if items:
         yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在读取商品详情"})
         yield _thinking(run.id, "tool.get_product", "读取首选商品详情", "running", 3)
-        detail = tools.get_product(db, product_id=items[0]["product_id"])
+        detail = _call_tool(
+            trace, plan.intent, "get_product", tools.get_product,
+            db=db, product_id=items[0]["product_id"],
+        )
         trace.write("tool", "tool_call", tool="get_product", args={"product_id": items[0]["product_id"]})
         trace.write("tool", "tool_observation", tool="get_product", found=detail.ok)
         yield _thinking(run.id, "tool.get_product", "读取首选商品详情", "done", 3)
 
-    answer, followups = _compose_answer(plan, items)
+    fallback_answer, followups = _compose_answer(plan, items)
     blocks = [{"type": "product_cards", "items": items}]
     yield sse_frame("block_delta", {"type": "block_delta", "run_id": run.id, "block": blocks[0]})
-    yield from _stream_text_and_end(db, run, trace, answer, blocks, followups)
+    user_prompt = (
+        f"{_history_prompt(history)}"
+        f"用户问题：{user_message.content}\n"
+        f"商品资料（JSON）：{json.dumps(items, ensure_ascii=False)}"
+    )
+    yield from _stream_answer(
+        db, run, trace, system=GUIDE_SYSTEM_PROMPT, user_prompt=user_prompt,
+        fallback_answer=fallback_answer, blocks=blocks, followups=followups,
+    )
 
 
-def _stream_add_to_cart(db: Session, run: AgentRun, user_message: Message, trace: TraceWriter) -> Iterator[str]:
+def _stream_knowledge(db: Session, run: AgentRun, user_message: Message,
+                      history: list[dict], trace: TraceWriter) -> Iterator[str]:
+    yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在检索知识库"})
+    yield _thinking(run.id, "tool.search_knowledge", "检索知识库", "running", 2)
+    results = _call_tool(
+        trace, "knowledge_qa", "search_knowledge", retriever.search,
+        db=db, query=user_message.content, top_k=settings.rag_top_k,
+    )
+    trace.write("tool", "tool_call", tool="search_knowledge",
+                args={"query": user_message.content, "top_k": settings.rag_top_k})
+    trace.write("tool", "tool_observation", tool="search_knowledge", count=len(results),
+                docs=[item["title"] for item in results], scores=[item["score"] for item in results])
+    yield _thinking(run.id, "tool.search_knowledge", "检索知识库", "done", 2)
+
+    if results:
+        fallback_answer = "根据知识库资料：\n" + "\n".join(
+            f"- {item['text']}（来源：《{item['title']}》）" for item in results
+        )
+    else:
+        fallback_answer = "知识库里暂时没有找到相关内容，可以换个问法，或让我推荐商品。"
+    user_prompt = (
+        f"{_history_prompt(history)}"
+        f"用户问题：{user_message.content}\n"
+        f"资料片段（JSON）：{json.dumps(results, ensure_ascii=False)}"
+    )
+    yield from _stream_answer(
+        db, run, trace, system=KNOWLEDGE_SYSTEM_PROMPT, user_prompt=user_prompt,
+        fallback_answer=fallback_answer, blocks=[],
+        followups=["支持退货吗", "帮我推荐 300 元以内的面霜"],
+    )
+
+
+def _stream_add_to_cart(db: Session, run: AgentRun, user_message: Message,
+                        trace: TraceWriter) -> Iterator[str]:
     yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在定位要加购的商品"})
     product = tools.find_product_in_text(db, user_message.content)
+    used_memory = False
+    if product is None:
+        # 多轮记忆：用"第一件/它/上一件"指代上一轮推荐的商品
+        items = memory.last_products(db, run.session_id)
+        index = memory.match_ordinal(user_message.content)
+        if index is not None and index < len(items):
+            product = tools.get_product_entity(db, items[index]["product_id"])
+            used_memory = product is not None
+            trace.write("memory", "resolve_ordinal", index=index, used_memory=used_memory)
+
     if product is None:
         answer = "没有识别出要加入购物车的商品，可以说得更具体一些，比如「把 轻语 Run 3 加入购物车」。"
         yield from _stream_text_and_end(db, run, trace, answer, [], ["推荐一双 500 元以内的运动鞋"])
         return
 
     yield _thinking(run.id, "tool.add_to_cart", f"加入购物车：{product.name}", "running", 2)
+    result = _call_tool(
+        trace, "add_to_cart", "add_to_cart", tools.add_to_cart,
+        db=db, account_id=run.account_id, product_id=product.id, quantity=1,
+    )
     trace.write("tool", "tool_call", tool="add_to_cart", args={"product_id": product.id, "quantity": 1})
-    result = tools.add_to_cart(db, account_id=run.account_id, product_id=product.id, quantity=1)
     trace.write("tool", "tool_observation", tool="add_to_cart", ok=result.ok, data=result.data)
     yield _thinking(run.id, "tool.add_to_cart", f"加入购物车：{product.name}", "done", 2)
 
     if result.ok:
-        answer = f"已经把「{product.name}」加入购物车，当前共 {result.data['quantity']} 件。"
+        prefix = "（根据上一轮推荐）" if used_memory else ""
+        answer = f"{prefix}已经把「{product.name}」加入购物车，当前共 {result.data['quantity']} 件。"
     else:
         answer = "加购失败：商品库存不足或已下架。"
     yield from _stream_text_and_end(db, run, trace, answer, [], ["再推荐一双 500 元以内的运动鞋"])
@@ -135,11 +252,17 @@ def _stream_add_to_cart(db: Session, run: AgentRun, user_message: Message, trace
 
 def run_stream(db: Session, run: AgentRun, user_message: Message) -> Iterator[str]:
     trace = TraceWriter(db, run)
-    plan = decide(user_message.content)
+    # 多轮记忆：取最近对话 + 上一轮推荐商品（在规划之前，供指代消解）
+    history = memory.recent_turns(db, run.session_id)
+    last_items = memory.last_products(db, run.session_id)
+    trace.write("memory", "retrieve", turns=len(history), last_product_count=len(last_items))
+
+    plan = decide(user_message.content, history)
     run.intent = plan.intent
+    run.plan_json = asdict(plan)
     db.commit()
     trace.write("planner", "plan", intent=plan.intent, category=plan.category_name,
-                budget=plan.budget, keywords=plan.keywords)
+                budget=plan.budget, keywords=plan.keywords, source=plan.source)
 
     yield sse_frame("message_start", {"type": "message_start", "run_id": run.id,
                                       "session_id": run.session_id, "trace_id": run.trace_id})
@@ -150,11 +273,13 @@ def run_stream(db: Session, run: AgentRun, user_message: Message) -> Iterator[st
     try:
         if plan.intent == "add_to_cart":
             yield from _stream_add_to_cart(db, run, user_message, trace)
+        elif plan.intent == "knowledge_qa":
+            yield from _stream_knowledge(db, run, user_message, history, trace)
         elif plan.intent == "chit_chat":
             answer = "我是迷你导购小助手：告诉我预算和场景，比如「帮我找一双适合夏天通勤的运动鞋，500 元以内」。"
             yield from _stream_text_and_end(db, run, trace, answer, [], ["推荐一款 300 元以内的面霜"])
         else:
-            yield from _stream_guide(db, run, plan, trace)
+            yield from _stream_guide(db, run, user_message, plan, history, trace)
         run.status = "succeeded"
         db.commit()
         trace.write("run", "end", status="succeeded")

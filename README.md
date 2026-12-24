@@ -9,6 +9,11 @@ API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 - 鉴权：bcrypt 密码 + Bearer token + 角色（user/merchant/admin）
 - 商品域：类目 / 商品列表 / 商品详情 / 购物车
 - Agent 运行时：意图路由 → ReAct 工具循环（检索→读详情→作答）→ SSE 流式输出 → trace 落库
+- LLM（可选）：DashScope OpenAI 兼容接口的意图路由 + 流式生成；无 Key 自动降级规则/模板
+- RAG：知识库入库（管理端 API + 种子文档）→ 切块 → 2-gram 检索 → 知识问答意图与来源引用
+- 多轮记忆：最近对话拼入模型 prompt；"把第一件加入购物车"可按序号解析上一轮推荐商品
+- 工具策略白名单：意图 → 允许工具集合，越权调用在运行时被拒绝并留 trace（policy.deny）
+- 评测 harness：意图 / RAG 召回 / 工具策略三套离线评测，报告落 eval/reports
 - 幂等：`client_message_id` 重复提交返回已有结果
 
 ## 架构
@@ -35,6 +40,9 @@ SSE: message_start → status → thinking_delta → text_delta → block_delta 
 cd E:\agentStu\mini-guide-agent
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8900
 ```
+
+启用真实 LLM（可选）：在启动前设置 `DASHSCOPE_API_KEY`（其余用 .env.example 里的默认值），
+health 接口的 `llm` 字段为 `true` 即生效；不设置则自动走规则 + 模板，功能完整可演示。
 
 依赖 MySQL（复用本地 Docker MySQL：127.0.0.1:3306，root/root），首次启动自动建表 + 种子数据：
 
@@ -67,12 +75,17 @@ docker exec deployments-mysql-1 mysql -uroot -proot -e "CREATE DATABASE IF NOT E
 | GET | /api/v1/agent/sessions | 会话列表 |
 | POST | /api/v1/agent/sessions/{id}/messages:stream | **SSE 对话（核心）** |
 | GET | /api/v1/agent/runs/{id}/trace | 执行链路回放 |
+| POST | /api/v1/admin/knowledge | 知识入库（admin，自动切块） |
+| GET | /api/v1/admin/knowledge | 知识文档列表（admin） |
 
 ## 验证脚本
 
 ```powershell
-# 一键端到端验收（health/登录/商品/SSE导购/加购/trace/幂等）
+# 一键端到端验收（health/登录/商品/SSE导购/加购/trace/幂等/知识问答）
 .\.venv\Scripts\python.exe scripts\e2e_check.py
+
+# 离线评测 harness（意图准确率 / RAG 命中率 / 工具策略）
+.\.venv\Scripts\python.exe eval\run_evals.py
 ```
 
 > 编码提示：Windows Git Bash 会把命令行里的中文转成 GBK，服务端按 UTF-8 严格解析会报
@@ -93,7 +106,10 @@ curl.exe -N -X POST "http://127.0.0.1:8900/api/v1/agent/sessions/$($sess.session
 | agent/tools.py（3 个工具） | tools.go（2000+ 行工具库） | 工具注册表结构一致 |
 | agent/runtime.py（SSE 生成器） | react.go 的 ReAct 循环 | 事件协议精简但兼容 |
 | trace 表 + /trace 接口 | agent_trace_events + 调试观测页 | 用于学习/排障 |
-| SQLAlchemy + 9 张表 | MySQL Store + 22 张表 | 保留核心域 |
+| memory.py 最近对话 + 序号解析 | memory.go 多轮记忆检索 | 最小实现，向量化可替换 |
+| tool_policy.py 白名单 | tool_policy.go 意图→工具策略 | 同款机制 |
+| eval/run_evals.py 三套离线评测 | quality/evals 9 个评测脚本 | 精简版，评测与线上同源 |
+| SQLAlchemy + 11 张表 | MySQL Store + 22 张表 | 保留核心域 |
 
 ## 下一步扩展（建议顺序）
 
