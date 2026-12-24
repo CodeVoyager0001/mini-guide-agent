@@ -24,6 +24,7 @@ class SessionIn(BaseModel):
 class MessageIn(BaseModel):
     client_message_id: str = ""
     content: str
+    attachments: list[dict] = []
 
 
 @router.post("/sessions")
@@ -109,7 +110,7 @@ def stream_message(session_id: str, payload: MessageIn, account: Account = Depen
 
     def generate():
         try:
-            yield from run_stream(db, run, message)
+            yield from run_stream(db, run, message, payload.attachments)
         finally:
             db.close()
 

@@ -4,3 +4,5 @@ sqlalchemy>=2.0
 pymysql
 bcrypt
 cryptography
+pillow
+python-multipart

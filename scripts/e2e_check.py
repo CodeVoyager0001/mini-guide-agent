@@ -3,9 +3,12 @@
 用法：.venv\\Scripts\\python.exe scripts\\e2e_check.py
 说明：所有请求体用 ensure_ascii 编码为纯 ASCII 的 JSON，避免 Windows 终端编码干扰。
 """
+import io
 import json
 import sys
 import urllib.request
+
+from PIL import Image as PILImage
 
 BASE = "http://127.0.0.1:8900"
 
@@ -95,6 +98,36 @@ def main() -> int:
     print("     answer:", knowledge_text.replace("\n", " | ")[:160])
     knowledge_trace = call("GET", f"/api/v1/agent/runs/{knowledge_run}/trace", token)
     print("     trace:", " -> ".join(f"{item['stage']}.{item['event_type']}" for item in knowledge_trace["items"]))
+
+    # [11] 图片上传 + 以图搜同款
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (64, 64), (200, 30, 30)).save(buffer, format="PNG")
+    boundary = "----miniagentboundary"
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="test.png"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+    ).encode() + buffer.getvalue() + f"\r\n--{boundary}--\r\n".encode()
+    request = urllib.request.Request(BASE + "/api/v1/files", data=body, method="POST")
+    request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=30) as response:
+        uploaded = json.loads(response.read().decode())
+    print("[11] upload:", uploaded["file_id"], "size=", uploaded["width"], "x", uploaded["height"])
+    image_search = call("POST", "/api/v1/search/image", token, {"file_id": uploaded["file_id"]})
+    print("[12] image search items:", len(image_search["items"]))
+
+    # [13] 语音能力配置
+    speech = call("GET", "/api/v1/speech/config", token)
+    print("[13] speech:", speech["asr"]["engine"], "/", speech["tts"]["engine"])
+
+    # [14] 动态配置中心（管理员）
+    admin = call("POST", "/api/v1/auth/login", payload={"username": "admin", "password": "admin123456"})["token"]
+    configs = call("GET", "/api/v1/admin/configs", admin)
+    print("[14] configs:", [item["key"] for item in configs["items"]])
+    patched = call("PATCH", "/api/v1/admin/configs/rag.top_k", admin, {"value": 2})
+    print("[15] patch rag.top_k ->", patched["value"])
+    call("PATCH", "/api/v1/admin/configs/rag.top_k", admin, {"value": 3})
     return 0
 
 

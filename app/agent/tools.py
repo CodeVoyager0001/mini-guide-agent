@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..db import new_id
 from ..models import CartItem, Category, Product
+from .. import storage
 
 
 @dataclass
@@ -100,8 +101,32 @@ def add_to_cart(db: Session, *, account_id: str, product_id: str, quantity: int 
     return ToolResult(True, {"product_id": product.id, "name": product.name, "quantity": total})
 
 
+def search_by_image(db: Session, *, file_path: str, top_k: int = 3) -> ToolResult:
+    """以图找同款：dHash 感知哈希 + 汉明距离（参考项目用 embedding+Milvus，接口同构）。"""
+    from PIL import Image as PILImage
+
+    try:
+        image = PILImage.open(file_path)
+        image.load()
+    except Exception:  # noqa: BLE001
+        return ToolResult(False, {"error": "invalid_image"})
+    matches = storage.search_similar(db, image, top_k=top_k)
+    items = []
+    for match in matches:
+        product = db.get(Product, match["product_id"])
+        if not product:
+            continue
+        category = db.get(Category, product.category_id)
+        item = product_dict(product, category.name if category else "")
+        item["distance"] = match["distance"]
+        items.append(item)
+    return ToolResult(True, {"items": items, "count": len(items)})
+
+
 TOOL_REGISTRY = {
     "search_products": "按类目/预算/关键词检索商品",
     "get_product": "读取单个商品详情",
     "add_to_cart": "把商品加入当前用户购物车",
+    "search_knowledge": "检索知识库片段",
+    "search_by_image": "以图找同款（感知哈希相似度）",
 }

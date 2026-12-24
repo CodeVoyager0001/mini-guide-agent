@@ -5,9 +5,10 @@ from typing import Iterator
 
 from sqlalchemy.orm import Session
 
+from .. import configcenter
 from ..config import settings
 from ..db import new_id
-from ..models import AgentRun, AgentTraceEvent, Message
+from ..models import AgentRun, AgentTraceEvent, Message, StoredFile
 from ..rag import retriever
 from . import llm, memory, tool_policy, tools
 from .planner import Plan, decide
@@ -116,7 +117,8 @@ def _stream_answer(db: Session, run: AgentRun, trace: TraceWriter, *, system: st
             return
 
     answer = "".join(collected).strip() or fallback_answer
-    yield from _persist_and_end(db, run, trace, answer, blocks, followups, model=settings.ai_large_model)
+    yield from _persist_and_end(db, run, trace, answer, blocks, followups,
+                                model=configcenter.get("ai.chat_model", settings.ai_large_model))
 
 
 def _compose_answer(plan: Plan, items: list[dict]) -> tuple[str, list[str]]:
@@ -149,6 +151,7 @@ def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
     result = _call_tool(
         trace, plan.intent, "search_products", tools.search_products,
         db=db, category_name=plan.category_name, keywords=plan.keywords, budget=plan.budget,
+        limit=configcenter.get_int("catalog.search_limit", 5),
     )
     trace.write("tool", "tool_call", tool="search_products",
                 args={"category": plan.category_name, "keywords": plan.keywords, "budget": plan.budget})
@@ -188,10 +191,10 @@ def _stream_knowledge(db: Session, run: AgentRun, user_message: Message,
     yield _thinking(run.id, "tool.search_knowledge", "检索知识库", "running", 2)
     results = _call_tool(
         trace, "knowledge_qa", "search_knowledge", retriever.search,
-        db=db, query=user_message.content, top_k=settings.rag_top_k,
+        db=db, query=user_message.content, top_k=configcenter.get_int("rag.top_k", settings.rag_top_k),
     )
     trace.write("tool", "tool_call", tool="search_knowledge",
-                args={"query": user_message.content, "top_k": settings.rag_top_k})
+                args={"query": user_message.content, "top_k": configcenter.get_int("rag.top_k", settings.rag_top_k)})
     trace.write("tool", "tool_observation", tool="search_knowledge", count=len(results),
                 docs=[item["title"] for item in results], scores=[item["score"] for item in results])
     yield _thinking(run.id, "tool.search_knowledge", "检索知识库", "done", 2)
@@ -250,14 +253,65 @@ def _stream_add_to_cart(db: Session, run: AgentRun, user_message: Message,
     yield from _stream_text_and_end(db, run, trace, answer, [], ["再推荐一双 500 元以内的运动鞋"])
 
 
-def run_stream(db: Session, run: AgentRun, user_message: Message) -> Iterator[str]:
+def _stream_image_search(db: Session, run: AgentRun, user_message: Message,
+                         attachments: list[dict], history: list[dict], trace: TraceWriter) -> Iterator[str]:
+    yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在分析图片"})
+    yield _thinking(run.id, "tool.search_by_image", "以图找同款", "running", 2)
+
+    file_id = ""
+    if attachments:
+        file_id = str(attachments[0].get("file_id", "")).strip()
+    record = db.get(StoredFile, file_id) if file_id else None
+    if record is None:
+        answer = "没有拿到有效的图片，请先上传商品图片，再对我说「帮我找同款」。"
+        yield from _stream_text_and_end(db, run, trace, answer, [], ["帮我推荐一款手机"])
+        return
+
+    trace.write("tool", "tool_call", tool="search_by_image", args={"file_id": file_id})
+    result = _call_tool(
+        trace, "image_search", "search_by_image", tools.search_by_image,
+        db=db, file_path=record.path, top_k=3,
+    )
+    items = result.data.get("items", [])
+    trace.write("tool", "tool_observation", tool="search_by_image", count=len(items),
+                distances=[item.get("distance") for item in items])
+    yield _thinking(run.id, "tool.search_by_image", "以图找同款", "done", 2)
+
+    if items:
+        fallback_answer = "以图找同款的结果：\n" + "\n".join(
+            f"{index}. {item['name']} ¥{item['price']:.0f}（相似距离 {item['distance']}）"
+            for index, item in enumerate(items, start=1)
+        ) + "\n需要的话，我可以把第一件加入购物车。"
+        followups = ["把第一件加入购物车"]
+    else:
+        fallback_answer = "没有找到足够相似的商品，可以换一张主体更清晰、背景更干净的商品图试试。"
+        followups = ["帮我推荐一款手机"]
+
+    blocks = [{"type": "product_cards", "items": items}] if items else []
+    if blocks:
+        yield sse_frame("block_delta", {"type": "block_delta", "run_id": run.id, "block": blocks[0]})
+    user_prompt = (
+        f"{_history_prompt(history)}"
+        f"用户问题：{user_message.content}（附带一张商品图片，走以图找同款）\n"
+        f"候选商品（JSON，distance 越小越相似）：{json.dumps(items, ensure_ascii=False)}"
+    )
+    yield from _stream_answer(
+        db, run, trace, system=GUIDE_SYSTEM_PROMPT, user_prompt=user_prompt,
+        fallback_answer=fallback_answer, blocks=blocks, followups=followups,
+    )
+
+
+def run_stream(db: Session, run: AgentRun, user_message: Message,
+               attachments: list[dict] | None = None) -> Iterator[str]:
     trace = TraceWriter(db, run)
+    attachments = attachments or []
     # 多轮记忆：取最近对话 + 上一轮推荐商品（在规划之前，供指代消解）
     history = memory.recent_turns(db, run.session_id)
     last_items = memory.last_products(db, run.session_id)
-    trace.write("memory", "retrieve", turns=len(history), last_product_count=len(last_items))
+    trace.write("memory", "retrieve", turns=len(history), last_product_count=len(last_items),
+                attachments=len(attachments))
 
-    plan = decide(user_message.content, history)
+    plan = decide(user_message.content, history, attachments)
     run.intent = plan.intent
     run.plan_json = asdict(plan)
     db.commit()
@@ -275,6 +329,8 @@ def run_stream(db: Session, run: AgentRun, user_message: Message) -> Iterator[st
             yield from _stream_add_to_cart(db, run, user_message, trace)
         elif plan.intent == "knowledge_qa":
             yield from _stream_knowledge(db, run, user_message, history, trace)
+        elif plan.intent == "image_search":
+            yield from _stream_image_search(db, run, user_message, attachments, history, trace)
         elif plan.intent == "chit_chat":
             answer = "我是迷你导购小助手：告诉我预算和场景，比如「帮我找一双适合夏天通勤的运动鞋，500 元以内」。"
             yield from _stream_text_and_end(db, run, trace, answer, [], ["推荐一款 300 元以内的面霜"])

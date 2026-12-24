@@ -7,6 +7,7 @@ TOOL_POLICY: dict[str, set[str]] = {
     "guide": {"search_products", "get_product"},
     "knowledge_qa": {"search_knowledge"},
     "add_to_cart": {"add_to_cart"},
+    "image_search": {"search_by_image"},
     "chit_chat": set(),
 }
 

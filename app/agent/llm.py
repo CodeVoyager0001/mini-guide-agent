@@ -9,6 +9,7 @@ import json
 import urllib.error
 import urllib.request
 
+from .. import configcenter
 from ..config import settings
 
 
@@ -40,7 +41,7 @@ def _loads_json(content: str) -> dict:
 def chat_json(system: str, user: str, model: str | None = None) -> dict:
     """要求模型输出 JSON 对象（意图路由用）。部分网关不支持 response_format，失败后重试。"""
     base_payload = {
-        "model": model or settings.ai_small_model,
+        "model": model or configcenter.get("ai.planner_model", settings.ai_small_model),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": 0,
     }
@@ -55,7 +56,7 @@ def chat_json(system: str, user: str, model: str | None = None) -> dict:
 def chat_stream(system: str, user: str, model: str | None = None):
     """逐段产出模型输出文本（上游流式）。异常由调用方捕获并降级。"""
     payload = {
-        "model": model or settings.ai_large_model,
+        "model": model or configcenter.get("ai.chat_model", settings.ai_large_model),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": 0.4,
         "stream": True,

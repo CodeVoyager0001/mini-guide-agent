@@ -3,17 +3,31 @@ import logging
 import secrets
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import configcenter
 from .config import settings
 from .db import Base, SessionLocal, engine, ensure_schema
-from .routers import admin_routes, agent_routes, auth_routes, cart_routes, product_routes
+from .routers import (
+    admin_routes,
+    agent_routes,
+    auth_routes,
+    cart_routes,
+    file_routes,
+    product_routes,
+    speech_routes,
+)
 from .seed import seed
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC_DIR = ROOT / "static"
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("mini_agent")
@@ -27,13 +41,13 @@ class RateLimiter:
         self.window = window_seconds
         self._buckets: dict[str, tuple[int, float]] = {}
 
-    def allow(self, key: str) -> bool:
+    def allow(self, key: str, limit: int) -> bool:
         now = time.time()
         count, started = self._buckets.get(key, (0, now))
         if now - started > self.window:
             self._buckets[key] = (1, now)
             return True
-        if count >= self.limit:
+        if count >= limit:
             return False
         self._buckets[key] = (count + 1, started)
         return True
@@ -53,6 +67,7 @@ def error_response(status: int, code: str, message: str, request_id: str) -> JSO
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
     ensure_schema()
+    configcenter.load()
     if settings.seed_on_start:
         with SessionLocal() as db:
             seed(db)
@@ -75,7 +90,8 @@ async def request_pipeline(request: Request, call_next):
     path = request.url.path
     if request.method != "OPTIONS" and path != "/api/v1/health" and not path.startswith("/api/v1/eval/"):
         key = request.headers.get("Authorization") or (request.client.host if request.client else "unknown")
-        if not rate_limiter.allow(key):
+        limit = configcenter.get_int("rate.limit_per_minute", settings.rate_limit_per_minute)
+        if not rate_limiter.allow(key, limit):
             return error_response(429, "rate_limited", "请求过于频繁，请稍后再试", request_id)
 
     started = time.perf_counter()
@@ -118,6 +134,17 @@ app.include_router(product_routes.router)
 app.include_router(cart_routes.router)
 app.include_router(agent_routes.router)
 app.include_router(admin_routes.router)
+app.include_router(file_routes.router)
+app.include_router(speech_routes.router)
+
+# Web 用户端（静态单页聊天 UI）：http://127.0.0.1:8900/app/
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/app", StaticFiles(directory=str(STATIC_DIR), html=True), name="app-ui")
+
+
+@app.get("/")
+def index():
+    return RedirectResponse("/app/")
 
 
 if __name__ == "__main__":

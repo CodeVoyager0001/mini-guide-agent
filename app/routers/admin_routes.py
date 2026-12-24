@@ -1,8 +1,11 @@
+from typing import Any
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .. import configcenter
 from ..auth import require_roles
 from ..db import get_db, new_id
 from ..errors import api_error
@@ -45,3 +48,23 @@ def list_knowledge(db: Session = Depends(get_db), account: Account = Depends(req
         ).scalar_one()
         items.append({"doc_id": doc.id, "title": doc.title, "chunks": chunk_count})
     return {"items": items}
+
+
+class ConfigPatchIn(BaseModel):
+    value: Any
+
+
+@router.get("/configs")
+def list_configs(account: Account = Depends(require_admin)):
+    return {"items": configcenter.all_items()}
+
+
+@router.patch("/configs/{key}")
+def patch_config(key: str, payload: ConfigPatchIn, account: Account = Depends(require_admin)):
+    try:
+        configcenter.set_value(key, payload.value, updated_by=account.username)
+    except KeyError:
+        raise api_error(404, "config_not_found", "配置项不存在")
+    except (TypeError, ValueError):
+        raise api_error(400, "invalid_value", "配置值类型不合法")
+    return {"key": key, "value": configcenter.get(key)}

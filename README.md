@@ -14,6 +14,10 @@ API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 - 多轮记忆：最近对话拼入模型 prompt；"把第一件加入购物车"可按序号解析上一轮推荐商品
 - 工具策略白名单：意图 → 允许工具集合，越权调用在运行时被拒绝并留 trace（policy.deny）
 - 评测 harness：意图 / RAG 召回 / 工具策略三套离线评测，报告落 eval/reports
+- 图片检索：上传图片（本地存储）→ dHash 感知哈希 + 汉明距离，以图找同款；Agent 图片意图接入
+- 语音：Web 端浏览器 WebSpeech（语音输入 + TTS 朗读），后端 /speech/config 描述能力便于替换云端 ASR/TTS
+- Web 用户端：内置单页聊天 UI（http://127.0.0.1:8900/app/），SSE 流式渲染/商品卡片/追问/图片找同款/朗读
+- 动态配置中心：app_configs 表 + 内存缓存 + 管理端 PATCH 热更新（模型名 / RAG top_k / 检索条数 / 限流阈值）
 - 幂等：`client_message_id` 重复提交返回已有结果
 
 ## 架构
@@ -40,6 +44,9 @@ SSE: message_start → status → thinking_delta → text_delta → block_delta 
 cd E:\agentStu\mini-guide-agent
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8900
 ```
+
+打开 Web 用户端：<http://127.0.0.1:8900/app/>（演示账号 demo / demo123456；支持流式气泡、
+商品卡片、追问、图片找同款、语音输入与朗读）。
 
 启用真实 LLM（可选）：在启动前设置 `DASHSCOPE_API_KEY`（其余用 .env.example 里的默认值），
 health 接口的 `llm` 字段为 `true` 即生效；不设置则自动走规则 + 模板，功能完整可演示。
@@ -77,6 +84,11 @@ docker exec deployments-mysql-1 mysql -uroot -proot -e "CREATE DATABASE IF NOT E
 | GET | /api/v1/agent/runs/{id}/trace | 执行链路回放 |
 | POST | /api/v1/admin/knowledge | 知识入库（admin，自动切块） |
 | GET | /api/v1/admin/knowledge | 知识文档列表（admin） |
+| POST | /api/v1/files | 上传图片（multipart，≤5MB） |
+| GET | /api/v1/files/{id} | 读取图片 |
+| POST | /api/v1/search/image | 以图找同款（dHash 相似度） |
+| GET | /api/v1/speech/config | 语音能力配置（ASR/TTS） |
+| GET / PATCH | /api/v1/admin/configs | 动态配置查看 / 热更新（admin） |
 
 ## 验证脚本
 
@@ -109,7 +121,11 @@ curl.exe -N -X POST "http://127.0.0.1:8900/api/v1/agent/sessions/$($sess.session
 | memory.py 最近对话 + 序号解析 | memory.go 多轮记忆检索 | 最小实现，向量化可替换 |
 | tool_policy.py 白名单 | tool_policy.go 意图→工具策略 | 同款机制 |
 | eval/run_evals.py 三套离线评测 | quality/evals 9 个评测脚本 | 精简版，评测与线上同源 |
-| SQLAlchemy + 11 张表 | MySQL Store + 22 张表 | 保留核心域 |
+| storage.py dHash 以图找同款 | imagevector + Milvus 向量检索 | 本地最小实现，接口可替换 |
+| speech_routes 浏览器语音 | httpapi/speech.go 讯飞实时 ASR/TTS | 用浏览器原生能力，云端可替换 |
+| configcenter.py 动态配置 | Nacos 配置中心 + 管理页 | 同职责，DB + 内存缓存 |
+| static/ 单页聊天 UI | React 管理后台 + 安卓客户端 | 用户端最小实现 |
+| SQLAlchemy + 13 张表 | MySQL Store + 22 张表 | 保留核心域 |
 
 ## 下一步扩展（建议顺序）
 

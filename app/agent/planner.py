@@ -22,7 +22,7 @@ ADD_TO_CART_HINTS = ["加入购物车", "加购", "添加到购物车"]
 KNOWLEDGE_HINTS = ["尺码", "保修", "退货", "售后", "怎么用", "用法", "能用吗", "注意事项", "政策", "材质", "发票"]
 GUIDE_HINTS = ["推荐", "找", "选", "想买", "适合", "预算", "怎么挑"]
 
-ALLOWED_INTENTS = {"guide", "add_to_cart", "knowledge_qa", "chit_chat"}
+ALLOWED_INTENTS = {"guide", "add_to_cart", "knowledge_qa", "image_search", "chit_chat"}
 
 
 @dataclass
@@ -98,8 +98,11 @@ def decide_llm(content: str, history: list[dict] | None = None) -> Plan:
     return Plan(intent=intent, category_name=category, budget=budget, keywords=keywords, source="llm")
 
 
-def decide(content: str, history: list[dict] | None = None) -> Plan:
+def decide(content: str, history: list[dict] | None = None, attachments: list[dict] | None = None) -> Plan:
     """唯一入口：模型优先，任何异常降级规则。history 用于多轮指代（"换成 500 的"）。"""
+    if attachments:
+        # 带图消息一律走以图搜同款（与参考项目的图片能力降级判断同位置）
+        return Plan(intent="image_search")
     if llm.enabled():
         try:
             return decide_llm(content, history)
