@@ -1,5 +1,7 @@
 # Mini Agent Shop（FastAPI 迷你 AI 导购后端）
 
+[![ci](https://github.com/CodeVoyager0001/mini-guide-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/CodeVoyager0001/mini-guide-agent/actions/workflows/ci.yml)
+
 一个 1200 行左右的个人项目：用 Python/FastAPI 复刻「AI 导购 Agent 后端」的最小闭环。
 API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 
@@ -18,6 +20,11 @@ API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 - 语音：Web 端浏览器 WebSpeech（语音输入 + TTS 朗读），后端 /speech/config 描述能力便于替换云端 ASR/TTS
 - Web 用户端：内置单页聊天 UI（http://127.0.0.1:8900/app/），SSE 流式渲染/商品卡片/追问/图片找同款/朗读
 - 动态配置中心：app_configs 表 + 内存缓存 + 管理端 PATCH 热更新（模型名 / RAG top_k / 检索条数 / 限流阈值）
+- 流式输出守卫：禁止模型提到本轮候选之外的商品（跨块缓冲 + 掩码替换 + trace 留痕）
+- Prompt 管理：落库 + 版本化 + 发布/回滚 + 历史记录，运行时读最新版；意图细分 guide_type（product/compare/outfit/browse）
+- 执行取消：`POST /runs/{id}/cancel`，生成器轮询取消标记，落库状态 canceled
+- 下单闭环：购物车结算（单事务扣库存→建单→清空），订单列表/详情
+- 工程质量：22 条 pytest 单测 + GitHub Actions CI（编译检查 + 单测）
 - 幂等：`client_message_id` 重复提交返回已有结果
 
 ## 架构
@@ -48,8 +55,9 @@ cd E:\agentStu\mini-guide-agent
 打开 Web 用户端：<http://127.0.0.1:8900/app/>（演示账号 demo / demo123456；支持流式气泡、
 商品卡片、追问、图片找同款、语音输入与朗读）。
 
-启用真实 LLM（可选）：在启动前设置 `DASHSCOPE_API_KEY`（其余用 .env.example 里的默认值），
-health 接口的 `llm` 字段为 `true` 即生效；不设置则自动走规则 + 模板，功能完整可演示。
+启用真实 LLM（可选）：把 `DASHSCOPE_API_KEY` 写进项目根目录 `.env`（已被 git 忽略），
+重启服务后 health 接口的 `llm` 字段为 `true` 即生效；不设置则自动走规则 + 模板，功能完整可演示。
+意图路由默认用 `qwen-plus`、回答生成用 `qwen3.6-plus`（经评测选型：qwen-plus 延迟 ~0.6s 且意图准确率 23/24），两者都可在管理端配置中心热更新。
 
 依赖 MySQL（复用本地 Docker MySQL：127.0.0.1:3306，root/root），首次启动自动建表 + 种子数据：
 
@@ -89,15 +97,23 @@ docker exec deployments-mysql-1 mysql -uroot -proot -e "CREATE DATABASE IF NOT E
 | POST | /api/v1/search/image | 以图找同款（dHash 相似度） |
 | GET | /api/v1/speech/config | 语音能力配置（ASR/TTS） |
 | GET / PATCH | /api/v1/admin/configs | 动态配置查看 / 热更新（admin） |
+| GET / PUT | /api/v1/admin/prompts | Prompt 列表 / 发布新版本（admin） |
+| GET / POST | /api/v1/admin/prompts/{key}/history · rollback | Prompt 历史 / 回滚（admin） |
+| POST | /api/v1/agent/runs/{id}/cancel | 取消执行 |
+| POST / GET | /api/v1/orders | 下单（购物车结算）/ 订单列表 |
+| GET | /api/v1/orders/{id} | 订单详情 |
 
 ## 验证脚本
 
 ```powershell
-# 一键端到端验收（health/登录/商品/SSE导购/加购/trace/幂等/知识问答）
+# 一键端到端验收（health/登录/商品/SSE导购/加购/trace/幂等/知识问答/图片/语音/配置）
 .\.venv\Scripts\python.exe scripts\e2e_check.py
 
 # 离线评测 harness（意图准确率 / RAG 命中率 / 工具策略）
 .\.venv\Scripts\python.exe eval\run_evals.py
+
+# 单元测试（pytest，sqlite 内存库，无需 MySQL；CI 跑的就是它）
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 > 编码提示：Windows Git Bash 会把命令行里的中文转成 GBK，服务端按 UTF-8 严格解析会报

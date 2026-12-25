@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import configcenter
+from .. import configcenter, prompts
 from ..auth import require_roles
 from ..db import get_db, new_id
 from ..errors import api_error
@@ -68,3 +68,45 @@ def patch_config(key: str, payload: ConfigPatchIn, account: Account = Depends(re
     except (TypeError, ValueError):
         raise api_error(400, "invalid_value", "配置值类型不合法")
     return {"key": key, "value": configcenter.get(key)}
+
+
+class PromptIn(BaseModel):
+    content: str
+
+
+class PromptRollbackIn(BaseModel):
+    version: int
+
+
+@router.get("/prompts")
+def list_prompts(account: Account = Depends(require_admin)):
+    return {"items": prompts.all_items()}
+
+
+@router.put("/prompts/{key}")
+def publish_prompt(key: str, payload: PromptIn, account: Account = Depends(require_admin)):
+    try:
+        version = prompts.publish(key, payload.content, actor=account.username)
+    except KeyError:
+        raise api_error(404, "prompt_not_found", "Prompt 不存在")
+    except ValueError as exc:
+        raise api_error(400, "invalid_prompt", str(exc))
+    return {"key": key, "version": version, "length": len(payload.content.strip())}
+
+
+@router.get("/prompts/{key}/history")
+def prompt_history(key: str, account: Account = Depends(require_admin)):
+    if key not in prompts.DEFAULTS:
+        raise api_error(404, "prompt_not_found", "Prompt 不存在")
+    return {"items": prompts.history(key)}
+
+
+@router.post("/prompts/{key}/rollback")
+def rollback_prompt(key: str, payload: PromptRollbackIn, account: Account = Depends(require_admin)):
+    try:
+        version = prompts.rollback(key, payload.version, actor=account.username)
+    except KeyError:
+        raise api_error(404, "prompt_not_found", "Prompt 不存在")
+    except ValueError as exc:
+        raise api_error(400, "invalid_version", str(exc))
+    return {"key": key, "version": version}

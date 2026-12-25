@@ -9,7 +9,7 @@ from .db import SessionLocal
 from .models import AppConfig
 
 DEFAULTS: dict[str, tuple[object, str]] = {
-    "ai.planner_model": ("qwen3.5-flash", "意图路由/规划模型（LLM 启用时生效）"),
+    "ai.planner_model": ("qwen-plus", "意图路由/规划模型（LLM 启用时生效）"),
     "ai.chat_model": ("qwen3.6-plus", "回答生成模型（LLM 启用时生效）"),
     "rag.top_k": (3, "知识检索返回片段数"),
     "catalog.search_limit": (5, "商品检索返回条数"),

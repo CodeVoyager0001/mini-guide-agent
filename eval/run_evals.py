@@ -39,11 +39,10 @@ def run_intent() -> dict:
     passed = 0
     for case in cases:
         plan = decide(case["query"])
-        ok = (
-            plan.intent == case.get("intent")
-            and plan.category_name == case.get("category_name")
-            and plan.budget == case.get("budget")
-        )
+        ok = plan.intent == case.get("intent")
+        # 类目/预算只在导购意图下有语义；非导购意图模型附带这些字段不算错
+        if ok and case.get("intent") == "guide":
+            ok = plan.category_name == case.get("category_name") and plan.budget == case.get("budget")
         passed += int(ok)
         details.append({
             "query": case["query"], "ok": ok,

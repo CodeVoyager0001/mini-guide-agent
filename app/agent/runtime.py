@@ -3,25 +3,32 @@ import time
 from dataclasses import asdict
 from typing import Iterator
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import configcenter
+from .. import configcenter, prompts
 from ..config import settings
 from ..db import new_id
-from ..models import AgentRun, AgentTraceEvent, Message, StoredFile
+from ..models import AgentRun, AgentTraceEvent, Message, Product, StoredFile
 from ..rag import retriever
 from . import llm, memory, tool_policy, tools
+from .guard import AnswerGuard
 from .planner import Plan, decide
 
-GUIDE_SYSTEM_PROMPT = (
-    "你是「小猪小狗」电商导购助手。只依据用户问题里提供的商品资料回答，禁止编造不存在的商品或参数。"
-    "回答用简体中文、80 字以内：先给结论，再给一句推荐理由，最后给一句下一步建议。"
-)
+# —— 运行取消：单进程内存标记；取消接口置位，生成器在推送循环里轮询 ——
+CANCELED_RUNS: set[str] = set()
 
-KNOWLEDGE_SYSTEM_PROMPT = (
-    "你是电商客服知识助手。只依据提供的资料片段回答，回答末尾注明来源标题；"
-    "资料不足时直接说明不知道，不要编造。"
-)
+
+def request_cancel(run_id: str) -> None:
+    CANCELED_RUNS.add(run_id)
+
+
+def is_canceled(run_id: str) -> bool:
+    return run_id in CANCELED_RUNS
+
+
+def clear_cancel(run_id: str) -> None:
+    CANCELED_RUNS.discard(run_id)
 
 
 def sse_frame(event: str, payload: dict) -> str:
@@ -91,15 +98,21 @@ def _persist_and_end(db: Session, run: AgentRun, trace: TraceWriter, answer: str
 def _stream_text_and_end(db: Session, run: AgentRun, trace: TraceWriter, answer: str,
                          blocks: list[dict], followups: list[str]) -> Iterator[str]:
     """模板回答路径（无模型 Key 时的兜底）：分块流式输出。"""
+    emitted: list[str] = []
     for piece in chunk_text(answer):
+        if is_canceled(run.id):
+            break
+        emitted.append(piece)
         yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": piece})
         time.sleep(0.01)
-    yield from _persist_and_end(db, run, trace, answer, blocks, followups, model="template")
+    final_text = "".join(emitted)
+    yield from _persist_and_end(db, run, trace, final_text, blocks, followups, model="template")
 
 
 def _stream_answer(db: Session, run: AgentRun, trace: TraceWriter, *, system: str, user_prompt: str,
-                   fallback_answer: str, blocks: list[dict], followups: list[str]) -> Iterator[str]:
-    """回答路径：有 Key 走大模型流式生成；无 Key / 上游失败时降级模板。"""
+                   fallback_answer: str, blocks: list[dict], followups: list[str],
+                   guard: AnswerGuard | None = None) -> Iterator[str]:
+    """回答路径：有 Key 走大模型流式生成（带输出守卫）；无 Key / 上游失败时降级模板。"""
     if not llm.enabled():
         yield from _stream_text_and_end(db, run, trace, fallback_answer, blocks, followups)
         return
@@ -107,15 +120,31 @@ def _stream_answer(db: Session, run: AgentRun, trace: TraceWriter, *, system: st
     collected: list[str] = []
     try:
         for delta in llm.chat_stream(system, user_prompt):
-            collected.append(delta)
-            yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": delta})
+            if is_canceled(run.id):
+                break
+            piece = guard.feed(delta) if guard else delta
+            if piece:
+                collected.append(piece)
+                yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": piece})
+        if guard:
+            tail = guard.flush()
+            if tail:
+                collected.append(tail)
+                yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": tail})
     except Exception as exc:  # noqa: BLE001
         trace.write("answer", "llm_error", error=str(exc))
+        if guard:
+            tail = guard.flush()
+            if tail:
+                collected.append(tail)
+                yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": tail})
         if not collected:
             # 一个字都没流出：整段降级模板
             yield from _stream_text_and_end(db, run, trace, fallback_answer, blocks, followups)
             return
 
+    if guard and guard.blocked:
+        trace.write("answer", "guard_blocked", blocked=sorted(set(guard.blocked)))
     answer = "".join(collected).strip() or fallback_answer
     yield from _persist_and_end(db, run, trace, answer, blocks, followups,
                                 model=configcenter.get("ai.chat_model", settings.ai_large_model))
@@ -141,6 +170,14 @@ def _compose_answer(plan: Plan, items: list[dict]) -> tuple[str, list[str]]:
     if len(items) > 1:
         followups.append(f"对比一下 {items[0]['name']} 和 {items[1]['name']}")
     return "\n".join(lines), followups
+
+
+def _guard_for_items(db: Session, items: list[dict]) -> AnswerGuard | None:
+    """构建输出守卫：禁止模型提到候选列表之外的商品名。"""
+    catalog = db.execute(select(Product).where(Product.status == "active")).scalars().all()
+    catalog_names = {row.name for row in catalog}
+    allowed_names = {item["name"] for item in items}
+    return AnswerGuard(forbidden_names=catalog_names - allowed_names)
 
 
 def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
@@ -180,8 +217,9 @@ def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
         f"商品资料（JSON）：{json.dumps(items, ensure_ascii=False)}"
     )
     yield from _stream_answer(
-        db, run, trace, system=GUIDE_SYSTEM_PROMPT, user_prompt=user_prompt,
+        db, run, trace, system=prompts.get("guide_system"), user_prompt=user_prompt,
         fallback_answer=fallback_answer, blocks=blocks, followups=followups,
+        guard=_guard_for_items(db, items),
     )
 
 
@@ -211,7 +249,7 @@ def _stream_knowledge(db: Session, run: AgentRun, user_message: Message,
         f"资料片段（JSON）：{json.dumps(results, ensure_ascii=False)}"
     )
     yield from _stream_answer(
-        db, run, trace, system=KNOWLEDGE_SYSTEM_PROMPT, user_prompt=user_prompt,
+        db, run, trace, system=prompts.get("knowledge_system"), user_prompt=user_prompt,
         fallback_answer=fallback_answer, blocks=[],
         followups=["支持退货吗", "帮我推荐 300 元以内的面霜"],
     )
@@ -296,8 +334,9 @@ def _stream_image_search(db: Session, run: AgentRun, user_message: Message,
         f"候选商品（JSON，distance 越小越相似）：{json.dumps(items, ensure_ascii=False)}"
     )
     yield from _stream_answer(
-        db, run, trace, system=GUIDE_SYSTEM_PROMPT, user_prompt=user_prompt,
+        db, run, trace, system=prompts.get("guide_system"), user_prompt=user_prompt,
         fallback_answer=fallback_answer, blocks=blocks, followups=followups,
+        guard=_guard_for_items(db, items),
     )
 
 
@@ -311,18 +350,33 @@ def run_stream(db: Session, run: AgentRun, user_message: Message,
     trace.write("memory", "retrieve", turns=len(history), last_product_count=len(last_items),
                 attachments=len(attachments))
 
-    plan = decide(user_message.content, history, attachments)
-    run.intent = plan.intent
-    run.plan_json = asdict(plan)
-    db.commit()
-    trace.write("planner", "plan", intent=plan.intent, category=plan.category_name,
-                budget=plan.budget, keywords=plan.keywords, source=plan.source)
-
+    # 先发首帧再规划：LLM 规划可能耗时数秒，客户端应立即拿到 run_id 与连接反馈
     yield sse_frame("message_start", {"type": "message_start", "run_id": run.id,
                                       "session_id": run.session_id, "trace_id": run.trace_id})
     yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "planner", "text": "正在理解你的需求"})
     yield _thinking(run.id, "planner", "分析需求并制定计划", "running", 1)
+
+    planner_started = time.perf_counter()
+    plan = decide(user_message.content, history, attachments)
+    planner_ms = int((time.perf_counter() - planner_started) * 1000)
+    run.intent = plan.intent
+    run.plan_json = asdict(plan)
+    db.commit()
+    trace.write("planner", "plan", intent=plan.intent, category=plan.category_name,
+                budget=plan.budget, keywords=plan.keywords, source=plan.source,
+                guide_type=plan.guide_type, duration_ms=planner_ms)
     yield _thinking(run.id, "planner", "分析需求并制定计划", "done", 1)
+
+    # 规划阶段被取消：直接收尾（此时还没有任何业务副作用）
+    if is_canceled(run.id):
+        clear_cancel(run.id)
+        run.status = "canceled"
+        db.commit()
+        trace.write("run", "end", status="canceled")
+        yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "canceled", "text": "执行已取消"})
+        yield sse_frame("message_end", {"type": "message_end", "run_id": run.id, "content": "",
+                                        "blocks": [], "followups": []})
+        return
 
     try:
         if plan.intent == "add_to_cart":
@@ -336,11 +390,20 @@ def run_stream(db: Session, run: AgentRun, user_message: Message,
             yield from _stream_text_and_end(db, run, trace, answer, [], ["推荐一款 300 元以内的面霜"])
         else:
             yield from _stream_guide(db, run, user_message, plan, history, trace)
-        run.status = "succeeded"
-        db.commit()
-        trace.write("run", "end", status="succeeded")
+
+        if is_canceled(run.id):
+            clear_cancel(run.id)
+            run.status = "canceled"
+            db.commit()
+            yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "canceled", "text": "执行已取消"})
+            trace.write("run", "end", status="canceled")
+        else:
+            run.status = "succeeded"
+            db.commit()
+            trace.write("run", "end", status="succeeded")
     except Exception as exc:  # noqa: BLE001
         db.rollback()
+        clear_cancel(run.id)
         run.status = "failed"
         run.reply = f"执行失败：{exc}"
         db.commit()

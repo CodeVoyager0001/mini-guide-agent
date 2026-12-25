@@ -1,5 +1,30 @@
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_env_file() -> None:
+    """读取项目根目录 .env（KEY=VALUE 每行一条），不覆盖已存在的环境变量。
+
+    零依赖实现：只支持注释、空行、KEY=VALUE 和简单引号，够用即可。
+    """
+    path = ROOT / ".env"
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_env_file()
 
 
 @dataclass(frozen=True)

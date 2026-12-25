@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import configcenter
+from . import configcenter, prompts
 from .config import settings
 from .db import Base, SessionLocal, engine, ensure_schema
 from .routers import (
@@ -21,6 +21,7 @@ from .routers import (
     auth_routes,
     cart_routes,
     file_routes,
+    order_routes,
     product_routes,
     speech_routes,
 )
@@ -68,6 +69,7 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
     ensure_schema()
     configcenter.load()
+    prompts.load()
     if settings.seed_on_start:
         with SessionLocal() as db:
             seed(db)
@@ -136,6 +138,7 @@ app.include_router(agent_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(file_routes.router)
 app.include_router(speech_routes.router)
+app.include_router(order_routes.router)
 
 # Web 用户端（静态单页聊天 UI）：http://127.0.0.1:8900/app/
 STATIC_DIR.mkdir(parents=True, exist_ok=True)

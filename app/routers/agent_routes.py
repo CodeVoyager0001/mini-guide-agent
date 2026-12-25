@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..agent.runtime import chunk_text, run_stream, sse_frame
+from ..agent.runtime import chunk_text, request_cancel, run_stream, sse_frame
 from ..auth import require_roles
 from ..db import SessionLocal, get_db, new_id
 from ..errors import api_error
@@ -115,6 +115,17 @@ def stream_message(session_id: str, payload: MessageIn, account: Account = Depen
             db.close()
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_run(run_id: str, db: Session = Depends(get_db), account: Account = Depends(require_user)):
+    run = db.get(AgentRun, run_id)
+    if not run or run.account_id != account.id:
+        raise api_error(404, "run_not_found", "执行不存在")
+    if run.status != "running":
+        return {"run_id": run_id, "status": run.status}
+    request_cancel(run_id)
+    return {"run_id": run_id, "status": "cancel_requested"}
 
 
 @router.get("/runs/{run_id}/trace")
