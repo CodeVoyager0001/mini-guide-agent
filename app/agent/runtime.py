@@ -6,7 +6,7 @@ from typing import Iterator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import configcenter, prompts
+from .. import configcenter, prompts, redis_state
 from ..config import settings
 from ..db import new_id
 from ..models import AgentRun, AgentTraceEvent, Message, Product, StoredFile
@@ -15,20 +15,19 @@ from . import llm, memory, tool_policy, tools
 from .guard import AnswerGuard
 from .planner import Plan, decide
 
-# —— 运行取消：单进程内存标记；取消接口置位，生成器在推送循环里轮询 ——
-CANCELED_RUNS: set[str] = set()
+# —— 运行取消：标记存 Redis（跨实例共享），Redis 不可用时自动降级内存 ——
 
 
 def request_cancel(run_id: str) -> None:
-    CANCELED_RUNS.add(run_id)
+    redis_state.request_cancel(run_id)
 
 
 def is_canceled(run_id: str) -> bool:
-    return run_id in CANCELED_RUNS
+    return redis_state.is_canceled(run_id)
 
 
 def clear_cancel(run_id: str) -> None:
-    CANCELED_RUNS.discard(run_id)
+    redis_state.clear_cancel(run_id)
 
 
 def sse_frame(event: str, payload: dict) -> str:

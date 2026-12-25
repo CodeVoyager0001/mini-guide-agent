@@ -7,3 +7,4 @@ cryptography
 pillow
 python-multipart
 pytest
+redis

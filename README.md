@@ -25,6 +25,7 @@ API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 - 执行取消：`POST /runs/{id}/cancel`，生成器轮询取消标记，落库状态 canceled
 - 下单闭环：购物车结算（单事务扣库存→建单→清空），订单列表/详情
 - 工程质量：22 条 pytest 单测 + GitHub Actions CI（编译检查 + 单测）
+- 状态外置：限流窗口与运行取消标记存 Redis，多实例共享；Redis 不可用自动降级进程内存
 - 幂等：`client_message_id` 重复提交返回已有结果
 
 ## 架构
@@ -114,6 +115,14 @@ docker exec deployments-mysql-1 mysql -uroot -proot -e "CREATE DATABASE IF NOT E
 
 # 单元测试（pytest，sqlite 内存库，无需 MySQL；CI 跑的就是它）
 .\.venv\Scripts\python.exe -m pytest -q
+```
+
+跨实例状态验证（Redis 共享限流/取消）：
+两个实例共用同一 MySQL/Redis，交替请求超阈值时应出现 429；
+在一个实例发起的长回答可在另一个实例取消（run.status=canceled）。
+
+```powershell
+Start-Process -FilePath ".\.venv\Scripts\python.exe" -ArgumentList "-m","uvicorn","app.main:app","--port","8901" -WorkingDirectory (Get-Location) -WindowStyle Hidden
 ```
 
 > 编码提示：Windows Git Bash 会把命令行里的中文转成 GBK，服务端按 UTF-8 严格解析会报

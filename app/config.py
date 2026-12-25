@@ -37,6 +37,7 @@ class Settings:
     rate_limit_per_minute: int = field(default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_MINUTE", "120")))
     body_limit_bytes: int = field(default_factory=lambda: int(os.getenv("BODY_LIMIT_BYTES", str(12 * 1024 * 1024))))
     seed_on_start: bool = field(default_factory=lambda: os.getenv("SEED_ON_START", "true").lower() == "true")
+    redis_url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"))
     # —— LLM（DashScope/OpenAI 兼容）—— 无 Key 时自动降级为规则实现
     ai_api_key: str = field(default_factory=lambda: os.getenv("DASHSCOPE_API_KEY", os.getenv("AI_API_KEY", "")))
     ai_base_url: str = field(default_factory=lambda: os.getenv(

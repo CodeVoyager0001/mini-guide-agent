@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import configcenter, prompts
+from . import configcenter, prompts, redis_state
 from .config import settings
 from .db import Base, SessionLocal, engine, ensure_schema
 from .routers import (
@@ -35,26 +35,13 @@ logger = logging.getLogger("mini_agent")
 
 
 class RateLimiter:
-    """固定窗口限流：单进程内存实现，生产多实例应换 Redis。"""
-
-    def __init__(self, limit: int, window_seconds: float = 60.0):
-        self.limit = limit
-        self.window = window_seconds
-        self._buckets: dict[str, tuple[int, float]] = {}
+    """限流入口：状态在 redis_state（跨实例共享）；Redis 不可用时自动降级内存。"""
 
     def allow(self, key: str, limit: int) -> bool:
-        now = time.time()
-        count, started = self._buckets.get(key, (0, now))
-        if now - started > self.window:
-            self._buckets[key] = (1, now)
-            return True
-        if count >= limit:
-            return False
-        self._buckets[key] = (count + 1, started)
-        return True
+        return redis_state.allow_rate(key, limit)
 
 
-rate_limiter = RateLimiter(settings.rate_limit_per_minute)
+rate_limiter = RateLimiter()
 
 
 def error_response(status: int, code: str, message: str, request_id: str) -> JSONResponse:
