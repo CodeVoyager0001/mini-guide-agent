@@ -14,6 +14,7 @@ DEFAULTS: dict[str, tuple[object, str]] = {
     "rag.top_k": (3, "知识检索返回片段数"),
     "catalog.search_limit": (5, "商品检索返回条数"),
     "rate.limit_per_minute": (120, "限流：每窗口请求上限"),
+    "context.max_tokens": (8000, "上下文 token 预算（含输出预留）"),
 }
 
 _cache: dict[str, object] = {}

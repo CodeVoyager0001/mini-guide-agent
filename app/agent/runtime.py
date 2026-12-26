@@ -6,7 +6,7 @@ from typing import Iterator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import configcenter, prompts, redis_state
+from .. import configcenter, prompts, redis_state, token_budget
 from ..config import settings
 from ..db import new_id
 from ..models import AgentRun, AgentTraceEvent, Message, Product, StoredFile
@@ -207,16 +207,27 @@ def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
         trace.write("tool", "tool_observation", tool="get_product", found=detail.ok)
         yield _thinking(run.id, "tool.get_product", "读取首选商品详情", "done", 3)
 
+    # 上下文预算：system 保底，history 旧的先丢，商品证据低分先丢
+    system_prompt = prompts.get("guide_system")
+    fitted = token_budget.fit_context(
+        system=system_prompt, history=history, evidence=items,
+        max_tokens=configcenter.get_int("context.max_tokens", 8000),
+    )
+    trace.write("context", "trim", dropped_history=fitted.dropped_history,
+                dropped_evidence=fitted.dropped_evidence,
+                estimated_tokens=fitted.estimated_tokens,
+                system_over_budget=fitted.system_over_budget)
+    items = fitted.evidence
     fallback_answer, followups = _compose_answer(plan, items)
     blocks = [{"type": "product_cards", "items": items}]
     yield sse_frame("block_delta", {"type": "block_delta", "run_id": run.id, "block": blocks[0]})
     user_prompt = (
-        f"{_history_prompt(history)}"
+        f"{_history_prompt(fitted.history)}"
         f"用户问题：{user_message.content}\n"
         f"商品资料（JSON）：{json.dumps(items, ensure_ascii=False)}"
     )
     yield from _stream_answer(
-        db, run, trace, system=prompts.get("guide_system"), user_prompt=user_prompt,
+        db, run, trace, system=system_prompt, user_prompt=user_prompt,
         fallback_answer=fallback_answer, blocks=blocks, followups=followups,
         guard=_guard_for_items(db, items),
     )
@@ -236,6 +247,18 @@ def _stream_knowledge(db: Session, run: AgentRun, user_message: Message,
                 docs=[item["title"] for item in results], scores=[item["score"] for item in results])
     yield _thinking(run.id, "tool.search_knowledge", "检索知识库", "done", 2)
 
+    # 上下文预算：知识证据同样按分数裁剪
+    system_prompt = prompts.get("knowledge_system")
+    fitted = token_budget.fit_context(
+        system=system_prompt, history=history, evidence=results,
+        max_tokens=configcenter.get_int("context.max_tokens", 8000),
+    )
+    trace.write("context", "trim", dropped_history=fitted.dropped_history,
+                dropped_evidence=fitted.dropped_evidence,
+                estimated_tokens=fitted.estimated_tokens,
+                system_over_budget=fitted.system_over_budget)
+    results = fitted.evidence
+
     if results:
         fallback_answer = "根据知识库资料：\n" + "\n".join(
             f"- {item['text']}（来源：《{item['title']}》）" for item in results
@@ -243,12 +266,12 @@ def _stream_knowledge(db: Session, run: AgentRun, user_message: Message,
     else:
         fallback_answer = "知识库里暂时没有找到相关内容，可以换个问法，或让我推荐商品。"
     user_prompt = (
-        f"{_history_prompt(history)}"
+        f"{_history_prompt(fitted.history)}"
         f"用户问题：{user_message.content}\n"
         f"资料片段（JSON）：{json.dumps(results, ensure_ascii=False)}"
     )
     yield from _stream_answer(
-        db, run, trace, system=prompts.get("knowledge_system"), user_prompt=user_prompt,
+        db, run, trace, system=system_prompt, user_prompt=user_prompt,
         fallback_answer=fallback_answer, blocks=[],
         followups=["支持退货吗", "帮我推荐 300 元以内的面霜"],
     )

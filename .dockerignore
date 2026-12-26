@@ -1,0 +1,12 @@
+.venv
+__pycache__
+*.pyc
+.git
+.github
+.vscode
+uploads
+eval/reports
+*.log
+tests
+scripts
+docs

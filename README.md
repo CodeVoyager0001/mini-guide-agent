@@ -26,6 +26,9 @@ API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 - 下单闭环：购物车结算（单事务扣库存→建单→清空），订单列表/详情
 - 工程质量：22 条 pytest 单测 + GitHub Actions CI（编译检查 + 单测）
 - 状态外置：限流窗口与运行取消标记存 Redis，多实例共享；Redis 不可用自动降级进程内存
+- 容器化：Dockerfile + docker-compose（api + mysql + redis），`docker compose up -d --build` 一键起全栈（宿主端口 8902）
+- MCP：`scripts/mcp_server.py` 以 stdio + JSON-RPC 暴露 4 个只读工具，`scripts/mcp_client.py` 演示 initialize → tools/list → tools/call
+- Token 预算器：拼上下文前估算并裁剪（system 保底 → history 旧的先丢 → evidence 低分先丢），trace 记录 context.trim
 - 幂等：`client_message_id` 重复提交返回已有结果
 
 ## 架构
@@ -123,6 +126,21 @@ docker exec deployments-mysql-1 mysql -uroot -proot -e "CREATE DATABASE IF NOT E
 
 ```powershell
 Start-Process -FilePath ".\.venv\Scripts\python.exe" -ArgumentList "-m","uvicorn","app.main:app","--port","8901" -WorkingDirectory (Get-Location) -WindowStyle Hidden
+```
+
+## Docker 一键起全栈
+
+```powershell
+docker compose up -d --build     # api(宿主 8902) + mysql + redis
+# 打开 http://127.0.0.1:8902/app/ 或 curl http://127.0.0.1:8902/api/v1/health
+docker compose down              # 停容器（数据卷保留）
+```
+
+## MCP 演示（Host ↔ Server，stdio）
+
+```powershell
+.\.venv\Scripts\python.exe scripts\mcp_client.py
+# [1] server info → [2] tools 列表(4 个) → [3] search_products 真实数据
 ```
 
 > 编码提示：Windows Git Bash 会把命令行里的中文转成 GBK，服务端按 UTF-8 严格解析会报
