@@ -63,11 +63,11 @@ def main() -> None:
     # 目标：调用 search_knowledge 工具，query="运动鞋尺码怎么选"，top_k=1，
     # 打印返回文本的前 120 字（应包含《运动鞋尺码选择指南》的片段）。
     #
-    # knowledge = client.rpc("tools/call", {
-    #     "name": "TODO-1 工具名",
-    #     "arguments": {"TODO-2 参数名": "运动鞋尺码怎么选", "TODO-3 参数名": 1},
-    # })
-    # print("[4] search_knowledge 返回(前120字):", knowledge["result"]["content"][0]["text"][:120])
+    knowledge = client.rpc("tools/call", {
+        "name": "search_knowledge",
+        "arguments": {"query": "运动鞋尺码怎么选", "top_k": 1},
+    })
+    print("[4] search_knowledge 返回(前120字):", knowledge["result"]["content"][0]["text"][:120])
     # ─────────────────────────────────────────────────────────────
 
     client.close()
