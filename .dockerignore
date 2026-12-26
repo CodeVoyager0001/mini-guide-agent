@@ -8,5 +8,11 @@ uploads
 eval/reports
 *.log
 tests
-scripts
+.env
+.env.*
 docs
+.clients
+.cache
+*.sqlite*
+*.db
+local-data

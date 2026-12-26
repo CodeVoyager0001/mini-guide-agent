@@ -5,6 +5,7 @@
 - 取消标记 SETEX 600s，跨实例可见；生成器轮询成本 ~0.1ms（本机）
 - Redis 不可用时自动降级进程内存（与项目"外部依赖必须可降级"的原则一致）
 """
+
 import json
 import logging
 import time
@@ -29,16 +30,21 @@ def _client_or_none():
     if _inited:
         return _client
     _inited = True
+    if not settings.redis_url or settings.redis_url == "offline://":
+        return None
     try:
         client = redis_lib.Redis.from_url(
-            settings.redis_url, socket_connect_timeout=0.5, socket_timeout=0.5, decode_responses=True,
+            settings.redis_url,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+            decode_responses=True,
         )
         client.ping()
         _client = client
-        logger.info("redis connected: %s", settings.redis_url)
+        logger.info("redis connected")
     except Exception as exc:  # noqa: BLE001
         _client = None
-        logger.warning("redis unavailable, fallback to memory state: %s", exc)
+        logger.warning("redis unavailable, fallback to memory state: %s", type(exc).__name__)
     return _client
 
 

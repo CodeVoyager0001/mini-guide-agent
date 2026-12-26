@@ -10,7 +10,7 @@
   <div id="login" class="login-overlay">
     <div class="login-card">
       <h1>小猪小狗 · 迷你导购</h1>
-      <p class="hint">演示账号 demo / demo123456</p>
+      <p class="hint">体验导购可使用 demo / demo123456</p>
       <input id="login-username" value="demo" placeholder="用户名" />
       <input id="login-password" type="password" value="demo123456" placeholder="密码" />
       <button id="login-btn">登录</button>
@@ -22,6 +22,7 @@
     <aside class="sidebar">
       <div class="brand">AI 导购</div>
       <button id="new-session" class="new-session">+ 新会话</button>
+      <input type="search" id="find-session" aria-label="搜索会话" placeholder="搜索会话" />
       <div id="session-list" class="session-list"></div>
       <div class="sidebar-footer">
         <span id="who"></span>
@@ -30,20 +31,37 @@
     </aside>
     <main class="chat">
       <header class="chat-header">
+        <button id="menu" aria-label="会话列表">会话</button>
         <span id="session-title">新会话</span>
+        <button id="pin">置顶</button>
+        <button id="delete-session">删除</button>
         <span id="status" class="status"></span>
       </header>
+      <nav class="store-nav" aria-label="商城">
+        <button data-page="products">商品</button>
+        <button data-page="cart">购物车</button>
+        <button data-page="coupons">优惠券</button>
+        <button data-page="orders">订单</button>
+        <button data-page="account">我的</button>
+      </nav>
       <div id="messages" class="messages"></div>
       <div id="attachment-chip" class="attachment hidden"></div>
       <footer class="composer">
         <button id="mic" title="语音输入">语音</button>
         <label class="upload" title="上传图片找同款">图片<input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden /></label>
         <textarea id="input" rows="1" placeholder="试试：帮我找一双适合夏天通勤的运动鞋，500 元以内"></textarea>
+        <button id="stop" class="hidden">停止</button>
         <button id="send">发送</button>
       </footer>
     </main>
   </div>
 
+  <dialog id="store">
+    <header><h2 id="panel-title"></h2><button id="close-store">关闭</button></header>
+    <div id="panel"></div>
+    <p id="panel-error" class="error" role="alert"></p>
+  </dialog>
   <script src="./chat.js"></script>
+  <script src="./store.js"></script>
 </body>
 </html>

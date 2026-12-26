@@ -72,7 +72,7 @@ def main() -> int:
 
     events, text, _ = stream(
         f"/api/v1/agent/sessions/{session_id}/messages:stream", token,
-        {"client_message_id": "e2e-cart-1", "content": "把轻语 Run 3 加入购物车"},
+        {"client_message_id": "e2e-cart-1", "content": "把第一件加入购物车"},
     )
     print("[6] add_to_cart SSE events:", " -> ".join(events))
     print("    answer:", text)

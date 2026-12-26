@@ -2,6 +2,7 @@
 
 说明：MCP server 里的 TOOLS 与这里语义一致（本文件是 FC 侧权威版本）。
 """
+
 from . import tool_policy
 
 SCHEMAS: dict[str, dict] = {
@@ -13,6 +14,8 @@ SCHEMAS: dict[str, dict] = {
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "query": {"type": "string", "description": "商品名或需求原文"},
+                    "negative": {"type": "array", "items": {"type": "string"}},
                     "category": {"type": ["string", "null"]},
                     "budget": {"type": ["number", "null"], "description": "预算上限（元）"},
                     "keywords": {"type": "array", "items": {"type": "string"}},

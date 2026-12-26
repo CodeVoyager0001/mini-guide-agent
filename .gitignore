@@ -5,3 +5,9 @@ __pycache__/
 *.log
 eval/reports/
 uploads/
+.clients/
+*.sqlite*
+*.db
+.ruff_cache/
+.cache/
+local-data/

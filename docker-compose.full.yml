@@ -1,0 +1,53 @@
+# Optional local development stack. Keep middleware on the Compose network.
+services:
+  api:
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MILVUS_URL: http://milvus:19530
+      NACOS_URL: http://nacos:8848/nacos
+    depends_on:
+      nacos:
+        condition: service_started
+      milvus:
+        condition: service_started
+  nacos:
+    image: nacos/nacos-server:v2.3.2
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "false"
+      JVM_XMS: 256m
+      JVM_XMX: 512m
+    volumes:
+      - nacos_store:/home/nacos/data
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    command: [etcd, --data-dir=/etcd, --listen-client-urls=http://0.0.0.0:2379, --advertise-client-urls=http://etcd:2379]
+    volumes:
+      - etcd_store:/etcd
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - objects:/data
+  milvus:
+    image: milvusdb/milvus:v2.5.10
+    command: [milvus, run, standalone]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    depends_on: [etcd, minio]
+    restart: unless-stopped
+    volumes:
+      - milvus_store:/var/lib/milvus
+
+volumes:
+  nacos_store:
+  etcd_store:
+  objects:
+  milvus_store:

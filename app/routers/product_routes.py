@@ -1,53 +1,101 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..agent import llm
-from ..agent.tools import product_dict
+from ..catalog import card, sku_dict, skus, visible
+from ..catalog import page as paginate
 from ..db import get_db
 from ..errors import api_error
-from ..models import Category, Product
+from ..models import Category, Merchant, Product
 
-router = APIRouter(tags=["catalog"])
+router = APIRouter(prefix="/api/v1", tags=["catalog"])
+DB = Annotated[Session, Depends(get_db)]
 
 
-@router.get("/api/v1/health")
+@router.get("/health")
 def health():
     return {"status": "ok", "llm": llm.enabled()}
 
 
-@router.get("/api/v1/categories")
-def categories(db: Session = Depends(get_db)):
-    rows = db.execute(select(Category)).scalars().all()
-    return {"items": [{"category_id": row.id, "name": row.name} for row in rows]}
+@router.get("/categories/tree")
+@router.get("/categories")
+def categories(db: DB):
+    return paginate(
+        [
+            dict(category_id=x.id, categoryId=x.id, name=x.name, children=[], parentId="")
+            for x in db.scalars(select(Category).order_by(Category.name))
+        ],
+        1,
+        500,
+    )
 
 
-@router.get("/api/v1/products")
+def merchant_view(m):
+    return dict(
+        merchantId=m.id,
+        merchant_id=m.id,
+        name=m.name,
+        status=m.status,
+        description=m.description,
+        logoUrl="",
+    )
+
+
+@router.get("/merchants")
+def merchants(db: DB, page: int = 1, page_size: int = 50):
+    return paginate(
+        [merchant_view(m) for m in db.scalars(select(Merchant).filter_by(status="active"))],
+        page,
+        page_size,
+    )
+
+
+@router.get("/products")
 def products(
+    db: DB,
     keyword: str = "",
     category_id: str = "",
     budget: float | None = None,
-    db: Session = Depends(get_db),
+    page: int = 1,
+    page_size: int = 100,
+    merchant_id: str = "",
 ):
-    query = select(Product).where(Product.status == "active")
+    stmt = visible()
     if category_id:
-        query = query.where(Product.category_id == category_id)
+        stmt = stmt.where(Product.category_id == category_id)
+    if merchant_id:
+        stmt = stmt.where(Product.merchant_id == merchant_id)
     if keyword:
-        query = query.where(Product.name.like(f"%{keyword}%"))
-    if budget:
-        query = query.where(Product.price <= budget)
-    rows = db.execute(query.order_by(Product.price.asc())).scalars().all()
-    items = []
-    for row in rows:
-        category = db.get(Category, row.category_id)
-        items.append(product_dict(row, category.name if category else ""))
-    return {"items": items}
+        stmt = stmt.where(
+            or_(
+                Product.name.contains(keyword, autoescape=True),
+                Product.brand.contains(keyword, autoescape=True),
+            )
+        )
+    if budget is not None:
+        stmt = stmt.where(Product.price <= budget)
+    result = paginate(db.scalars(stmt.order_by(Product.price, Product.id)).all(), page, page_size)
+    result["items"] = [card(db, p) for p in result["items"]]
+    return result
 
 
-@router.get("/api/v1/products/{product_id}")
-def product_detail(product_id: str, db: Session = Depends(get_db)):
-    row = db.get(Product, product_id)
-    if not row:
+def get_product(db, pid):
+    item = db.scalar(visible().where(Product.id == pid))
+    if not item:
         raise api_error(404, "product_not_found", "商品不存在")
-    category = db.get(Category, row.category_id)
-    return {"product": product_dict(row, category.name if category else "")}
+    return item
+
+
+@router.get("/products/{pid}")
+def detail(pid: str, db: DB):
+    data = card(db, get_product(db, pid))
+    return {**data, "product": data}
+
+
+@router.get("/products/{pid}/skus")
+def variants(pid: str, db: DB):
+    get_product(db, pid)
+    return paginate([sku_dict(s) for s in skus(db, pid)])

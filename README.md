@@ -1,180 +1,116 @@
-# Mini Agent Shop（FastAPI 迷你 AI 导购后端）
+# Mini Guide Agent · Python AI 导购商城
 
-[![ci](https://github.com/CodeVoyager0001/mini-guide-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/CodeVoyager0001/mini-guide-agent/actions/workflows/ci.yml)
+Python 3.12、FastAPI 和 SQLAlchemy 实现的导购与交易服务。用户可以用文字、图片或浏览器语音选商品，在对话中改购物车和确认下单。商家可以上架、发货，管理员可以管理配置、Prompt、评测、风险状态和运行轨迹。
 
-一个 1200 行左右的个人项目：用 Python/FastAPI 复刻「AI 导购 Agent 后端」的最小闭环。
-API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
+接口对照 [xzxg-shop 的 fcd509b 版本](https://github.com/LYP-leo/xzxg-shop/tree/fcd509b37fed4adba1c888fa7766b25bc22f070e)。仓库包含 Python 服务、独立 Web 用户端和客户端适配脚本。原项目 React、Android 源码与数据集由使用者在本地提供，导出文件放在被 Git 忽略的 `.clients/`。
 
-## 覆盖的能力
+## 先运行本地演示
 
-- HTTP 基础设施：request_id 贯穿、访问日志、请求体限制、固定窗口限流、统一错误体 `{code,message,request_id}`
-- 鉴权：bcrypt 密码 + Bearer token + 角色（user/merchant/admin）
-- 商品域：类目 / 商品列表 / 商品详情 / 购物车
-- Agent 运行时：意图路由 → ReAct 工具循环（检索→读详情→作答）→ SSE 流式输出 → trace 落库
-- LLM（可选）：DashScope OpenAI 兼容接口的意图路由 + 流式生成；无 Key 自动降级规则/模板
-- RAG：知识库入库（管理端 API + 种子文档）→ 切块 → 2-gram 检索 → 知识问答意图与来源引用
-- 多轮记忆：最近对话拼入模型 prompt；"把第一件加入购物车"可按序号解析上一轮推荐商品
-- 工具策略白名单：意图 → 允许工具集合，越权调用在运行时被拒绝并留 trace（policy.deny）
-- 评测 harness：意图 / RAG 召回 / 工具策略三套离线评测，报告落 eval/reports
-- 图片检索：上传图片（本地存储）→ dHash 感知哈希 + 汉明距离，以图找同款；Agent 图片意图接入
-- 语音：Web 端浏览器 WebSpeech（语音输入 + TTS 朗读），后端 /speech/config 描述能力便于替换云端 ASR/TTS
-- Web 用户端：内置单页聊天 UI（http://127.0.0.1:8900/app/），SSE 流式渲染/商品卡片/追问/图片找同款/朗读
-- 动态配置中心：app_configs 表 + 内存缓存 + 管理端 PATCH 热更新（模型名 / RAG top_k / 检索条数 / 限流阈值）
-- 流式输出守卫：禁止模型提到本轮候选之外的商品（跨块缓冲 + 掩码替换 + trace 留痕）
-- Prompt 管理：落库 + 版本化 + 发布/回滚 + 历史记录，运行时读最新版；意图细分 guide_type（product/compare/outfit/browse）
-- 执行取消：`POST /runs/{id}/cancel`，生成器轮询取消标记，落库状态 canceled
-- 下单闭环：购物车结算（单事务扣库存→建单→清空），订单列表/详情
-- 工程质量：22 条 pytest 单测 + GitHub Actions CI（编译检查 + 单测）
-- 状态外置：限流窗口与运行取消标记存 Redis，多实例共享；Redis 不可用自动降级进程内存
-- 容器化：Dockerfile + docker-compose（api + mysql + redis），`docker compose up -d --build` 一键起全栈（宿主端口 8902）
-- MCP：`scripts/mcp_server.py` 以 stdio + JSON-RPC 暴露 4 个只读工具，`scripts/mcp_client.py` 演示 initialize → tools/list → tools/call
-- Token 预算器：拼上下文前估算并裁剪（system 保底 → history 旧的先丢 → evidence 低分先丢），trace 记录 context.trim
-- 工具网关：策略→缓存→超时→重试→结构化错误唯一入口；只读工具才允许重试（写工具绝不重试）；只读结果 60s Redis 缓存（trace cache.hit/miss）
-- 原生 Function Calling：`agent.tool_mode=fc` 时由模型自选工具与参数（含 2 步上限），classic 模式保留规则两跳；两者共用同一工具网关
-- 幂等：`client_message_id` 重复提交返回已有结果
-
-## 架构
-
-```
-客户端 (curl / 前端 / 安卓)
-   │  POST /api/v1/agent/sessions/{id}/messages:stream
-   ▼
-main.py 中间件：request_id → 体限 → 限流 → 访问日志
-   ▼
-routers/agent_routes.py  ← 鉴权、幂等去重、建 run
-   ▼
-agent/runtime.py  run_stream（SSE 生成器）
-   ├─ agent/planner.py   规则意图：guide / add_to_cart / chit_chat
-   ├─ agent/tools.py     search_products / get_product / add_to_cart
-   └─ trace 写入 agent_trace_events（每步可回放）
-   ▼
-SSE: message_start → status → thinking_delta → text_delta → block_delta → message_end
-```
-
-## 快速开始
+在项目根目录使用 PowerShell。以下命令创建独立的 SQLite 数据库，绕开业务数据库和云模型配置。
 
 ```powershell
-cd E:\agentStu\mini-guide-agent
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts/demo.py
+```
+
+打开 [用户端](http://127.0.0.1:8910/app/) 或 [接口文档](http://127.0.0.1:8910/docs)。演示数据保存在 `local-data/demo/`，重复启动保留账号、库存与订单。可用 `--port` 改端口。首启有 7 件示例商品、5 篇知识、优惠券和满减活动。
+
+| 身份 | 初始账号 | 初始密码 | 页面 |
+| --- | --- | --- | --- |
+| 用户 | demo | demo123456 | /app/ |
+| 评测用户 | user | user123456 | /app/ |
+| 商家 | merchant | merchant123456 | /ops/ |
+| 管理员 | admin | admin123456 | /ops/ |
+
+这些账号用于本机测试。对外部署前关闭 `SEED_ON_START`，自行配置账号与商家，并更换已经存在的演示凭据。**付款为模拟余额支付，没有真实扣款。**
+
+### 导入完整样例并打开原版后台
+
+需要 Git、Node.js 和本地参考仓库。假设两个项目在同一父目录，参考仓库目录名是 `project01`。如需获取参考项目，可在有权使用的范围内运行 `git clone https://github.com/LYP-leo/xzxg-shop.git ../project01`。脚本从固定提交导出两端文件，忽略未提交内容，重跑时会更新 Vite 和 Gradle 的服务地址配置。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/clients.py --source ..\project01 --api http://127.0.0.1:8910 --android-api http://10.0.2.2:8910
+npm.cmd --prefix .clients/frontend ci
+npm.cmd --prefix .clients/frontend run build
+.\.venv\Scripts\python.exe scripts/demo.py --dataset ..\project01\quality\data\ecommerce_agent_dataset
+```
+
+启动时发现构建产物就会挂载 [React 运营后台](http://127.0.0.1:8910/ops/)。导入工具从 JSON 读取 294 个商品、973 个 SKU 和 1,962 个知识片段。商品图片按原路径读取，请保留原数据目录。首次导入的 SKU 默认库存为 30，重复导入会刷新商品描述和价格并保留已有库存。演示脚本记住数据目录，下次直接运行 `scripts/demo.py` 即可。
+
+Android Studio 打开 `.clients/android-native`，使用 Android SDK 35 和匹配项目 Gradle 的 JDK。模拟器用 `10.0.2.2` 访问宿主机。真机需通过 `--android-api` 配置可达的服务地址。脚本导出的客户端只供本地构建，本仓库不分发 APK。
+
+### 验收一笔订单
+
+1. 用户在对话里输入“推荐 500 元内的通勤跑鞋”“把第一件加入购物车”“把购物车第一件改成 2 件”。进入购物车核对商品、数量与优惠。
+2. 输入“确认下单”，在订单页点击“模拟支付”。在另一个浏览器窗口以商家身份进入运营后台，找到同一笔订单并发货。
+3. 用户刷新订单列表，确认收货后评价。管理员在调试观测中根据 run ID 检查意图、工具决策和引用证据。
+4. 在新会话推荐手机，上传跑鞋图片，再把第一件加入购物车，核对新增商品 ID。输入“推荐恒温花洒”，当前样例无货时应提示未找到，不返回无关商品。
+
+## 技术与代码入口
+
+| 模块 | 主要实现 |
+| --- | --- |
+| [Agent 运行时](app/agent/runtime.py) | SSE、会话恢复、取消、请求去重、上下文预算、导购子意图、规则调度与原生 Function Calling、流式商品名过滤、Trace |
+| [动作与记忆](app/agent/actions.py) | 文字和图片共用商品卡引用，按轮次、类目和序号定位。服务域处理购物车、订单、评价、优惠与页面导航 |
+| [工具网关](app/agent/tool_gateway.py) | 21 项内部工具。白名单、只读检索超时和重试、带目录版本号的缓存。写操作由当前指令授权，随请求事务提交。MCP stdio 另暴露 4 项只读工具 |
+| [交易服务](app/commerce.py) | 规格、选中项、按商家拆单、满减和优惠券、条件扣库存、幂等、模拟付款、超时关闭、取消返库返券、收货评价 |
+| [检索](app/rag/retriever.py) | 文档切块、BM25、商品元数据、向量与稀疏结果 RRF 融合、可选外部精排、同商品片段去重 |
+| [文件与图片](app/storage.py) | 本地或 MinIO、图片格式与尺寸验证、头像、私有文件权限、dHash 与图像向量检索 |
+| [商家和后台](app/routers/operations.py) | 角色授权、商家资源归属、商品与规格、活动、评价审核、账号和商品风险状态、文本/HTML/JSON 入库与去重 |
+| [运维](app/routers/observability.py) | 运行记录、评测工具与报告、Milvus 集合状态。[配置中心](app/configcenter.py) 支持 DB、可选 Nacos、模型切换与热更新。[提示词](app/prompts.py) 支持草稿、发布、版本与回滚 |
+| [语音](app/routers/speech_routes.py) | 浏览器 Web Speech、讯飞 WebSocket 听写、讯飞/豆包/兼容 HTTP 语音合成适配器 |
+
+接口前缀为 `/api/v1`，使用 Bearer Token。原版 v3 文档的 75 个 HTTP 方法和路径均有对应入口。保留旧版 `POST /orders`、`GET /categories` 等兼容路径。字段、供应商行为和客户端边缘场景还需分项验证。
+
+- 发消息使用 `POST /agent/sessions/{sid}/messages:stream`，请求带 `content` 和本轮唯一的 `client_message_id`。引用历史卡片可以指定 `reference_run_id`。图片先通过 `POST /files` 上传，再传入 `attachments` 数组中的 `file_id`。
+- 结算使用 `POST /orders:checkout`，客户端可传 `Idempotency-Key` 或 `client_request_id`，重试复用同一值。订单 30 分钟未支付，在查询或处理订单时检查过期并释放库存。
+- 模型模式在管理员配置里切换 `agent.tool_mode` 为 `fc`。模型自主调用上限由 `agent.max_steps` 控制，默认 2，最高 6。规则兜底查询单独执行。没有密钥时使用规则与模板。
+
+## 正常服务和中间件
+
+常规启动读取环境变量和项目根目录的 `.env`，以环境变量为先。参数见 [.env.example](.env.example)。首次连接旧版数据库前请备份，启动时会创建新增表、补列，并更新旧购物车唯一约束以支持多规格。
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8900
 ```
 
-打开 Web 用户端：<http://127.0.0.1:8900/app/>（演示账号 demo / demo123456；支持流式气泡、
-商品卡片、追问、图片找同款、语音输入与朗读）。
-
-启用真实 LLM（可选）：把 `DASHSCOPE_API_KEY` 写进项目根目录 `.env`（已被 git 忽略），
-重启服务后 health 接口的 `llm` 字段为 `true` 即生效；不设置则自动走规则 + 模板，功能完整可演示。
-意图路由默认用 `qwen-plus`、回答生成用 `qwen3.6-plus`（经评测选型：qwen-plus 延迟 ~0.6s 且意图准确率 23/24），两者都可在管理端配置中心热更新。
-
-依赖 MySQL（复用本地 Docker MySQL：127.0.0.1:3306，root/root），首次启动自动建表 + 种子数据：
-
-| 账号 | 密码 | 角色 |
-|---|---|---|
-| demo | demo123456 | user |
-| merchant | merchant123456 | merchant |
-| admin | admin123456 | admin |
-
-建库（只需一次）：
+基础 Compose 包含 MySQL 8.4、Redis 7 和 API。扩展 Compose 加入 Milvus、etcd、MinIO 和 Nacos。两条启动命令选择一条，服务地址为 [http://127.0.0.1:8902/app/](http://127.0.0.1:8902/app/)。容器使用开发默认凭据，未包含外部客户端文件。
 
 ```powershell
-docker exec deployments-mysql-1 mysql -uroot -proot -e "CREATE DATABASE IF NOT EXISTS mini_shop CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
 ```
 
-## API 一览
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | /api/v1/health | 健康检查（限流豁免） |
-| POST | /api/v1/auth/register | 注册（user 角色） |
-| POST | /api/v1/auth/login | 登录，返回 token |
-| GET | /api/v1/auth/me | 当前账号 |
-| GET | /api/v1/categories | 类目列表 |
-| GET | /api/v1/products | 商品列表（keyword/category_id/budget） |
-| GET | /api/v1/products/{id} | 商品详情 |
-| GET | /api/v1/cart | 购物车 |
-| POST | /api/v1/cart/items | 加购 |
-| POST | /api/v1/agent/sessions | 新建会话 |
-| GET | /api/v1/agent/sessions | 会话列表 |
-| POST | /api/v1/agent/sessions/{id}/messages:stream | **SSE 对话（核心）** |
-| GET | /api/v1/agent/runs/{id}/trace | 执行链路回放 |
-| POST | /api/v1/admin/knowledge | 知识入库（admin，自动切块） |
-| GET | /api/v1/admin/knowledge | 知识文档列表（admin） |
-| POST | /api/v1/files | 上传图片（multipart，≤5MB） |
-| GET | /api/v1/files/{id} | 读取图片 |
-| POST | /api/v1/search/image | 以图找同款（dHash 相似度） |
-| GET | /api/v1/speech/config | 语音能力配置（ASR/TTS） |
-| GET / PATCH | /api/v1/admin/configs | 动态配置查看 / 热更新（admin） |
-| GET / PUT | /api/v1/admin/prompts | Prompt 列表 / 发布新版本（admin） |
-| GET / POST | /api/v1/admin/prompts/{key}/history · rollback | Prompt 历史 / 回滚（admin） |
-| POST | /api/v1/agent/runs/{id}/cancel | 取消执行 |
-| POST / GET | /api/v1/orders | 下单（购物车结算）/ 订单列表 |
-| GET | /api/v1/orders/{id} | 订单详情 |
-
-## 验证脚本
+完整部署时可把本地数据目录挂载到 `/app/local-data/ecommerce_agent_dataset`。等待数据库、API 和向量服务就绪后运行以下命令。
 
 ```powershell
-# 一键端到端验收（health/登录/商品/SSE导购/加购/trace/幂等/知识问答/图片/语音/配置）
-.\.venv\Scripts\python.exe scripts\e2e_check.py
+docker compose exec api python scripts/import_catalog.py
+docker compose exec api python scripts/index_vectors.py --kind all
+```
 
-# 离线评测 harness（意图准确率 / RAG 命中率 / 工具策略）
-.\.venv\Scripts\python.exe eval\run_evals.py
+直接运行脚本时使用同一份数据库和 `DATASET_DIR` 配置。商品或文档发生变更后再次运行索引命令。商品状态、商家状态与库存仍会通过 SQL 校验。
 
-# 单元测试（pytest，sqlite 内存库，无需 MySQL；CI 跑的就是它）
+| 环境设置 | 作用 |
+| --- | --- |
+| `MYSQL_DSN`、`REDIS_URL` | 主库和共享状态。无 Redis 时限流、取消使用进程内状态 |
+| `DASHSCOPE_API_KEY` 或 `AI_API_KEY`、`AI_BASE_URL` | OpenAI 兼容规划和回答。第二端点用 `ALT_AI_BASE_URL` 和 `ALT_AI_API_KEY`，后台选择 `ai.active_provider=alternate` |
+| `MINIO_ENDPOINT`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY` | 对象存储。端点填写主机和端口。未设置时保存在本地 |
+| `MILVUS_URL`、`VECTOR_PREFIX` | Milvus REST v2。默认本地文本特征哈希和图像直方图，可配置 `EMBED_URL`、`IMAGE_EMBED_URL` 与 `RERANK_URL`。更换模型或维度后换集合前缀并重建索引 |
+| `NACOS_URL`、`NACOS_GROUP`、`NACOS_DATA_ID` | 使用独立 JSON 配置集，同步允许的非密钥字段。进程按访问约每 15 秒刷新，异常时保留上次快照 |
+| `INGEST_HOSTS` | 允许服务器抓取的 HTTPS 域名，逗号分隔，默认关闭远程抓取 |
+| `XUNFEI_*`、`TTS_PROVIDER` | 可选听写与合成。合成取值 `xunfei`、`doubao`、`compatible`，需配置对应服务和授权 |
+
+## 测试与评测
+
+```powershell
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe eval/reference.py --data ..\project01\quality\data
+.\.venv\Scripts\python.exe eval/native.py --source ..\project01
 ```
 
-跨实例状态验证（Redis 共享限流/取消）：
-两个实例共用同一 MySQL/Redis，交替请求超阈值时应出现 429；
-在一个实例发起的长回答可在另一个实例取消（run.status=canceled）。
-
-```powershell
-Start-Process -FilePath ".\.venv\Scripts\python.exe" -ArgumentList "-m","uvicorn","app.main:app","--port","8901" -WorkingDirectory (Get-Location) -WindowStyle Hidden
-```
-
-## Docker 一键起全栈
-
-```powershell
-docker compose up -d --build     # api(宿主 8902) + mysql + redis
-# 打开 http://127.0.0.1:8902/app/ 或 curl http://127.0.0.1:8902/api/v1/health
-docker compose down              # 停容器（数据卷保留）
-```
-
-## MCP 演示（Host ↔ Server，stdio）
-
-```powershell
-.\.venv\Scripts\python.exe scripts\mcp_client.py
-# [1] server info → [2] tools 列表(4 个) → [3] search_products 真实数据
-```
-
-> 编码提示：Windows Git Bash 会把命令行里的中文转成 GBK，服务端按 UTF-8 严格解析会报
-> "error parsing the body"。用 PowerShell 发中文，或直接用 e2e_check.py（内部 ensure_ascii）。
-
-手动验证（PowerShell）：
-$login = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8900/api/v1/auth/login -ContentType 'application/json' -Body '{"username":"demo","password":"demo123456"}'
-$h = @{ Authorization = "Bearer $($login.token)" }
-$sess = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8900/api/v1/agent/sessions -Headers $h -ContentType 'application/json' -Body '{"title":"demo"}'
-curl.exe -N -X POST "http://127.0.0.1:8900/api/v1/agent/sessions/$($sess.session_id)/messages:stream" -H "Authorization: Bearer $($login.token)" -H "Content-Type: application/json" -d '{\"client_message_id\":\"m1\",\"content\":\"帮我找一双适合夏天通勤的运动鞋，500 元以内\"}'
-```
-
-## 与参考项目（xzxg-shop）的对照
-
-| 本迷你项目 | 参考项目对应物 | 差异 |
-|---|---|---|
-| agent/planner.py（规则） | agent/ 的 planner 小模型 | 换成 LLM 只需替换 `decide()` |
-| agent/tools.py（3 个工具） | tools.go（2000+ 行工具库） | 工具注册表结构一致 |
-| agent/runtime.py（SSE 生成器） | react.go 的 ReAct 循环 | 事件协议精简但兼容 |
-| trace 表 + /trace 接口 | agent_trace_events + 调试观测页 | 用于学习/排障 |
-| memory.py 最近对话 + 序号解析 | memory.go 多轮记忆检索 | 最小实现，向量化可替换 |
-| tool_policy.py 白名单 | tool_policy.go 意图→工具策略 | 同款机制 |
-| eval/run_evals.py 三套离线评测 | quality/evals 9 个评测脚本 | 精简版，评测与线上同源 |
-| storage.py dHash 以图找同款 | imagevector + Milvus 向量检索 | 本地最小实现，接口可替换 |
-| speech_routes 浏览器语音 | httpapi/speech.go 讯飞实时 ASR/TTS | 用浏览器原生能力，云端可替换 |
-| configcenter.py 动态配置 | Nacos 配置中心 + 管理页 | 同职责，DB + 内存缓存 |
-| static/ 单页聊天 UI | React 管理后台 + 安卓客户端 | 用户端最小实现 |
-| SQLAlchemy + 13 张表 | MySQL Store + 22 张表 | 保留核心域 |
-
-## 下一步扩展（建议顺序）
-
-1. 接真实 LLM：`planner.decide` 换成调用 DashScope/Qwen 的 OpenAI 兼容接口（只改一个函数）
-2. 加 RAG：知识表 + 切块 + MySQL LIKE 检索起步，再换 Milvus
-3. 加评测：参照 quality/evals 的 jsonl + 脚本模式，给意图和召回各写 20 条用例
-4. 加前端：一条 SSE 流即可驱动聊天气泡 UI
+- Pytest 使用独立临时库，覆盖 SSE 回放、图片指代、越权、库存、拆单、优惠、履约、草稿和旧库升级等。
+- `eval/reference.py` 在临时 SQLite 导入样例，输出命中率、MRR、P95 和失败编号，报告保存到 `eval/reports/`。知识命中按题集期望的片段 ID 或所属商品 ID 计算。
+- `eval/native.py` 会在临时服务上调用所指定本地仓库的 Node.js 评测脚本，请使用可信的参考仓库。原版 101 题使用旧标签 `EVAL_INTENT_SCHEMA=legacy`，30 道服务域题使用 v3 细分标签。商品检索脚本传入题集中的品牌与类目条件。20 道端到端题主要检查回复关键词，另有数据库断言验证实际交易变化。
+- `eval/run_evals.py` 面向当前已初始化的数据库，默认关闭模型与外部向量服务。显式传 `--live` 时允许调用已配置的供应商，可能产生费用。`scripts/mcp_client.py` 可验证 stdio 工具握手、商品和知识检索。
+- 真实云端模型、语音供应商和 Android 真机效果仍需在对应环境验证。检索模板与模拟付款适合开发和演示。

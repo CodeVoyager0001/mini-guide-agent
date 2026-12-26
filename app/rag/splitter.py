@@ -6,6 +6,8 @@
 
 
 def split_document(content: str, max_chars: int = 120, overlap: int = 15) -> list[str]:
+    if max_chars <= 0 or not 0 <= overlap < max_chars:
+        raise ValueError("分块长度必须大于重叠长度")
     text = " ".join(content.split())
     if not text:
         return []

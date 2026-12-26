@@ -9,9 +9,23 @@
     .venv\\Scripts\\python.exe eval\\run_evals.py            # 三套全跑
     .venv\\Scripts\\python.exe eval\\run_evals.py --intent   # 只跑意图
 """
+
 import argparse
 import json
 import sys
+import os
+
+# Explicit opt-in avoids spending tokens when running a local regression suite.
+if __name__ == "__main__" and "--live" not in sys.argv:
+    os.environ.update(
+        DASHSCOPE_API_KEY="",
+        AI_API_KEY="",
+        ALT_AI_API_KEY="",
+        RERANK_URL="",
+        MILVUS_URL="",
+        EMBED_URL="",
+    )
+
 from datetime import datetime
 from pathlib import Path
 
@@ -44,14 +58,26 @@ def run_intent() -> dict:
         if ok and case.get("intent") == "guide":
             ok = plan.category_name == case.get("category_name") and plan.budget == case.get("budget")
         passed += int(ok)
-        details.append({
-            "query": case["query"], "ok": ok,
-            "expected": {k: case.get(k) for k in ("intent", "category_name", "budget")},
-            "actual": {"intent": plan.intent, "category_name": plan.category_name, "budget": plan.budget,
-                       "source": plan.source},
-        })
-    return {"suite": "intent", "total": len(cases), "passed": passed,
-            "pass_rate": round(passed / len(cases), 4) if cases else 0.0, "details": details}
+        details.append(
+            {
+                "query": case["query"],
+                "ok": ok,
+                "expected": {k: case.get(k) for k in ("intent", "category_name", "budget")},
+                "actual": {
+                    "intent": plan.intent,
+                    "category_name": plan.category_name,
+                    "budget": plan.budget,
+                    "source": plan.source,
+                },
+            }
+        )
+    return {
+        "suite": "intent",
+        "total": len(cases),
+        "passed": passed,
+        "pass_rate": round(passed / len(cases), 4) if cases else 0.0,
+        "details": details,
+    }
 
 
 def run_rag() -> dict:
@@ -64,13 +90,22 @@ def run_rag() -> dict:
             titles = [item["title"] for item in results]
             ok = case["expected_title"] in titles
             hit += int(ok)
-            details.append({
-                "query": case["query"], "ok": ok,
-                "expected_title": case["expected_title"], "top_titles": titles,
-                "top_scores": [item["score"] for item in results],
-            })
-    return {"suite": "rag_recall", "total": len(cases), "hit": hit,
-            "hit_rate": round(hit / len(cases), 4) if cases else 0.0, "details": details}
+            details.append(
+                {
+                    "query": case["query"],
+                    "ok": ok,
+                    "expected_title": case["expected_title"],
+                    "top_titles": titles,
+                    "top_scores": [item["score"] for item in results],
+                }
+            )
+    return {
+        "suite": "rag_recall",
+        "total": len(cases),
+        "hit": hit,
+        "hit_rate": round(hit / len(cases), 4) if cases else 0.0,
+        "details": details,
+    }
 
 
 def run_tool_policy() -> dict:
@@ -81,14 +116,27 @@ def run_tool_policy() -> dict:
         actual = is_allowed(case["intent"], case["tool"])
         ok = actual == case["expected"]
         passed += int(ok)
-        details.append({"intent": case["intent"], "tool": case["tool"], "ok": ok,
-                        "expected": case["expected"], "actual": actual})
-    return {"suite": "tool_policy", "total": len(cases), "passed": passed,
-            "pass_rate": round(passed / len(cases), 4) if cases else 0.0, "details": details}
+        details.append(
+            {
+                "intent": case["intent"],
+                "tool": case["tool"],
+                "ok": ok,
+                "expected": case["expected"],
+                "actual": actual,
+            }
+        )
+    return {
+        "suite": "tool_policy",
+        "total": len(cases),
+        "passed": passed,
+        "pass_rate": round(passed / len(cases), 4) if cases else 0.0,
+        "details": details,
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--live", action="store_true", help="允许使用已配置的外部模型和向量服务")
     parser.add_argument("--intent", action="store_true")
     parser.add_argument("--rag", action="store_true")
     parser.add_argument("--policy", action="store_true")
@@ -116,14 +164,18 @@ def main() -> int:
 
     for report in reports:
         if report["suite"] == "rag_recall":
-            print(f"[{report['suite']}] hit {report['hit']}/{report['total']}  hit_rate={report['hit_rate']}")
+            print(
+                f"[{report['suite']}] hit {report['hit']}/{report['total']}  hit_rate={report['hit_rate']}"
+            )
         else:
-            print(f"[{report['suite']}] pass {report['passed']}/{report['total']}  pass_rate={report['pass_rate']}")
+            print(
+                f"[{report['suite']}] pass {report['passed']}/{report['total']}  pass_rate={report['pass_rate']}"
+            )
         failures = [item for item in report["details"] if not item["ok"]]
         for item in failures[:5]:
             print("  FAIL:", json.dumps(item, ensure_ascii=False)[:200])
     print(f"planner_mode={summary['planner_mode']} report={report_path}")
-    return 0
+    return int(any(not x["ok"] for r in reports for x in r["details"]))
 
 
 if __name__ == "__main__":

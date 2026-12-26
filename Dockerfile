@@ -12,6 +12,8 @@ RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirror
 
 COPY app ./app
 COPY static ./static
+COPY scripts ./scripts
+COPY eval ./eval
 
 EXPOSE 8900
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8900"]

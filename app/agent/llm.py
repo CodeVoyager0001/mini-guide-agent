@@ -5,7 +5,9 @@
 - 没配置 API Key 时 enabled() 为 False，上层自动降级到规则/模板
 - chat_stream 消费上游 SSE，逐段产出文本，供下游再包成我们的 SSE 帧
 """
+
 import json
+import os
 import urllib.error
 import urllib.request
 
@@ -13,18 +15,29 @@ from .. import configcenter
 from ..config import settings
 
 
+def endpoint():
+    if (
+        os.getenv("ALT_AI_BASE_URL")
+        and os.getenv("ALT_AI_API_KEY")
+        and configcenter.get("ai.active_provider") == "alternate"
+    ):
+        return os.environ["ALT_AI_BASE_URL"].rstrip("/"), os.environ["ALT_AI_API_KEY"]
+    return settings.ai_base_url, settings.ai_api_key
+
+
 def enabled() -> bool:
-    return bool(settings.ai_api_key)
+    return bool(endpoint()[1])
 
 
 def _post_chat(payload: dict) -> dict:
+    url, key = endpoint()
     request = urllib.request.Request(
-        f"{settings.ai_base_url}/chat/completions",
+        f"{url}/chat/completions",
         data=json.dumps(payload, ensure_ascii=True).encode(),
         method="POST",
     )
     request.add_header("Content-Type", "application/json")
-    request.add_header("Authorization", f"Bearer {settings.ai_api_key}")
+    request.add_header("Authorization", f"Bearer {key}")
     with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
         return json.loads(response.read().decode("utf-8"))
 
@@ -34,7 +47,7 @@ def _loads_json(content: str) -> dict:
     if text.startswith("```"):
         text = text.strip("`")
         if text.startswith("json"):
-            text = text[len("json"):]
+            text = text[len("json") :]
     return json.loads(text)
 
 
@@ -53,8 +66,9 @@ def chat_json(system: str, user: str, model: str | None = None) -> dict:
     return _loads_json(content)
 
 
-def chat_tools(messages: list[dict], tools_schema: list[dict], model: str | None = None,
-               temperature: float = 0.0) -> dict:
+def chat_tools(
+    messages: list[dict], tools_schema: list[dict], model: str | None = None, temperature: float = 0.0
+) -> dict:
     """原生 Function Calling：返回 assistant message（可能含 tool_calls）。"""
     payload = {
         "model": model or configcenter.get("ai.planner_model", settings.ai_small_model),
@@ -72,7 +86,7 @@ def _iter_stream(response):
         line = raw_line.decode("utf-8").strip()
         if not line.startswith("data:"):
             continue
-        chunk = line[len("data:"):].strip()
+        chunk = line[len("data:") :].strip()
         if chunk == "[DONE]":
             break
         try:
@@ -90,13 +104,14 @@ def stream_messages(messages: list[dict], model: str | None = None, temperature:
         "temperature": temperature,
         "stream": True,
     }
+    url, key = endpoint()
     request = urllib.request.Request(
-        f"{settings.ai_base_url}/chat/completions",
+        f"{url}/chat/completions",
         data=json.dumps(payload, ensure_ascii=True).encode(),
         method="POST",
     )
     request.add_header("Content-Type", "application/json")
-    request.add_header("Authorization", f"Bearer {settings.ai_api_key}")
+    request.add_header("Authorization", f"Bearer {key}")
     with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
         yield from _iter_stream(response)
 

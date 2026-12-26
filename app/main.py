@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import secrets
@@ -21,7 +22,8 @@ from .routers import (
     auth_routes,
     cart_routes,
     file_routes,
-    order_routes,
+    observability,
+    operations,
     product_routes,
     speech_routes,
 )
@@ -78,23 +80,29 @@ async def request_pipeline(request: Request, call_next):
 
     path = request.url.path
     if request.method != "OPTIONS" and path != "/api/v1/health" and not path.startswith("/api/v1/eval/"):
-        key = request.headers.get("Authorization") or (request.client.host if request.client else "unknown")
+        key = request.headers.get("Authorization") or (
+            request.client.host if request.client else "unknown"
+        )
         limit = configcenter.get_int("rate.limit_per_minute", settings.rate_limit_per_minute)
-        if not rate_limiter.allow(key, limit):
+        if not rate_limiter.allow(hashlib.sha256(key.encode()).hexdigest(), limit):
             return error_response(429, "rate_limited", "请求过于频繁，请稍后再试", request_id)
 
     started = time.perf_counter()
     response = await call_next(request)
     duration_ms = int((time.perf_counter() - started) * 1000)
-    logger.info(json.dumps({
-        "event": "http_request",
-        "request_id": request_id,
-        "method": request.method,
-        "path": path,
-        "status": response.status_code,
-        "duration_ms": duration_ms,
-        "client_ip": request.client.host if request.client else "",
-    }))
+    logger.info(
+        json.dumps(
+            {
+                "event": "http_request",
+                "request_id": request_id,
+                "method": request.method,
+                "path": path,
+                "status": response.status_code,
+                "duration_ms": duration_ms,
+                "client_ip": request.client.host if request.client else "",
+            }
+        )
+    )
     response.headers["X-Request-ID"] = request_id
     return response
 
@@ -119,17 +127,24 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 app.include_router(auth_routes.router)
+app.include_router(auth_routes.profile)
 app.include_router(product_routes.router)
 app.include_router(cart_routes.router)
 app.include_router(agent_routes.router)
 app.include_router(admin_routes.router)
+app.include_router(operations.router)
+app.include_router(observability.router)
 app.include_router(file_routes.router)
 app.include_router(speech_routes.router)
-app.include_router(order_routes.router)
+
 
 # Web 用户端（静态单页聊天 UI）：http://127.0.0.1:8900/app/
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/app", StaticFiles(directory=str(STATIC_DIR), html=True), name="app-ui")
+
+OPS_DIR = ROOT / ".clients" / "frontend" / "dist"
+if (OPS_DIR / "index.html").exists():
+    app.mount("/ops", StaticFiles(directory=str(OPS_DIR), html=True), name="operations-ui")
 
 
 @app.get("/")

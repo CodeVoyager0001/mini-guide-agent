@@ -8,3 +8,6 @@ pillow
 python-multipart
 pytest
 redis
+httpx>=0.27
+minio>=7.2
+websockets>=14

@@ -2,8 +2,9 @@
 
 协议三步走一遍，就是 Host 侧"把 MCP 工具转成自己工具注册表"的雏形。
 
-练习区在文件末尾（TODO）：补上 search_knowledge 的 tools/call 调用。
+示例包含商品搜索和知识检索。
 """
+
 import json
 import subprocess
 import sys
@@ -16,8 +17,12 @@ class McpClient:
     def __init__(self):
         self.proc = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "mcp_server.py")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
         )
         self._next_id = 0
 
@@ -41,32 +46,37 @@ class McpClient:
 def main() -> None:
     client = McpClient()
 
-    init = client.rpc("initialize", {
-        "protocolVersion": "2025-06-18",
-        "capabilities": {},
-        "clientInfo": {"name": "mini-guide-agent", "version": "1.0.0"},
-    })
+    init = client.rpc(
+        "initialize",
+        {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "mini-guide-agent", "version": "1.0.0"},
+        },
+    )
     print("[1] server:", init["result"]["serverInfo"])
     client.rpc("notifications/initialized", notify=True)
 
     listed = client.rpc("tools/list")
     print("[2] tools:", [tool["name"] for tool in listed["result"]["tools"]])
 
-    result = client.rpc("tools/call", {
-        "name": "search_products",
-        "arguments": {"category": "运动鞋服", "budget": 500},
-    })
+    result = client.rpc(
+        "tools/call",
+        {
+            "name": "search_products",
+            "arguments": {"category": "运动鞋服", "budget": 500},
+        },
+    )
     text = result["result"]["content"][0]["text"]
     print("[3] search_products 返回(前120字):", text[:120])
 
-    # ── 练习区（TODO，补完取消注释后运行）────────────────────────────
-    # 目标：调用 search_knowledge 工具，query="运动鞋尺码怎么选"，top_k=1，
-    # 打印返回文本的前 120 字（应包含《运动鞋尺码选择指南》的片段）。
-    #
-    knowledge = client.rpc("tools/call", {
-        "name": "search_knowledge",
-        "arguments": {"query": "运动鞋尺码怎么选", "top_k": 1},
-    })
+    knowledge = client.rpc(
+        "tools/call",
+        {
+            "name": "search_knowledge",
+            "arguments": {"query": "运动鞋尺码怎么选", "top_k": 1},
+        },
+    )
     print("[4] search_knowledge 返回(前120字):", knowledge["result"]["content"][0]["text"][:120])
     # ─────────────────────────────────────────────────────────────
 

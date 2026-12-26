@@ -67,29 +67,29 @@ SEED_KNOWLEDGE = [
     {
         "title": "退换货政策",
         "content": "未拆封商品支持 7 天无理由退货，运费由买家承担。已拆封的个人护理类商品不支持无理由退货。"
-                   "质量问题请在签收后 48 小时内联系商家并提供照片，可选择换货或退款。"
-                   "退款将在商家确认后 1-3 个工作日原路返回。",
+        "质量问题请在签收后 48 小时内联系商家并提供照片，可选择换货或退款。"
+        "退款将在商家确认后 1-3 个工作日原路返回。",
     },
     {
         "title": "运动鞋尺码选择指南",
         "content": "运动鞋建议按脚长选择内长，正常脚型选正码；宽脚或高脚背建议选大半码。"
-                   "夏天通勤若搭配薄袜，可按正码购买。跑步鞋建议预留 0.5 码空间以免顶趾。"
-                   "拿不准时可咨询客服并提供脚长数据。",
+        "夏天通勤若搭配薄袜，可按正码购买。跑步鞋建议预留 0.5 码空间以免顶趾。"
+        "拿不准时可咨询客服并提供脚长数据。",
     },
     {
         "title": "敏感肌面霜使用说明",
         "content": "敏感肌面霜首次使用前建议在耳后试用 24 小时。每日早晚洁面后取珍珠大小涂抹，避开眼周。"
-                   "如出现刺痛或泛红请立即停用并咨询医生。产品开封后建议 6 个月内用完。",
+        "如出现刺痛或泛红请立即停用并咨询医生。产品开封后建议 6 个月内用完。",
     },
     {
         "title": "手机保修与售后",
         "content": "手机自签收之日起享有一年官方保修，电池、充电器等配件保修 6 个月。"
-                   "人为损坏、进水不在保修范围内。保修期内出现非人为故障，可凭订单号到官方售后网点免费维修。",
+        "人为损坏、进水不在保修范围内。保修期内出现非人为故障，可凭订单号到官方售后网点免费维修。",
     },
     {
         "title": "发票开具说明",
         "content": "支持电子发票，订单完成后 24 小时内可在订单详情页申请开具。"
-                   "发票抬头支持个人或公司，开具后发送至账户预留邮箱，重开需联系客服。",
+        "发票抬头支持个人或公司，开具后发送至账户预留邮箱，重开需联系客服。",
     },
 ]
 
@@ -97,6 +97,51 @@ SEED_KNOWLEDGE = [
 def seed(db: Session) -> None:
     seed_catalog(db)
     seed_knowledge(db)
+    from .models import DataVersion, Merchant, Offer
+
+    if not db.get(Merchant, "m_demo"):
+        db.add(Merchant(id="m_demo", name="向导精选"))
+    for account in db.scalars(
+        select(Account).where(Account.role == "merchant", Account.merchant_id == "")
+    ):
+        if account.username == "merchant":
+            account.merchant_id = "m_demo"
+    # The reference includes a separately seeded mouse outside its catalogue export.
+    if not db.get(Product, "p_mouse_001"):
+        cat = db.scalar(select(Category).filter_by(name="电脑办公"))
+        if not cat:
+            cat = Category(id=new_id("cat"), name="电脑办公")
+            db.add(cat)
+            db.flush()
+        db.add(
+            Product(
+                id="p_mouse_001",
+                category_id=cat.id,
+                brand="向导",
+                name="Quiet Mouse S 静音鼠标",
+                price=129,
+                stock=120,
+                description="适合办公室和通勤的无线鼠标，采用低噪按键。",
+                selling_points=["低噪按键", "办公便携"],
+                attributes={"sub_category": "鼠标"},
+            )
+        )
+        db.flush()
+    if not db.get(Offer, "coupon_demo"):
+        db.add(
+            Offer(
+                id="coupon_demo",
+                kind="coupon",
+                name="新人满 200 减 20",
+                threshold_amount=200,
+                discount_amount=20,
+            )
+        )
+    if not db.get(Offer, "promo_demo"):
+        db.add(Offer(id="promo_demo", name="满 500 减 30", threshold_amount=500, discount_amount=30))
+    if not db.get(DataVersion, "catalog"):
+        db.add(DataVersion(key="catalog"))
+    db.commit()
 
 
 def seed_catalog(db: Session) -> None:
@@ -104,12 +149,34 @@ def seed_catalog(db: Session) -> None:
         return
 
     accounts = [
-        Account(id=new_id("acct"), username="admin", password_hash=hash_password("admin123456"),
-                display_name="平台管理员", role="admin"),
-        Account(id=new_id("acct"), username="merchant", password_hash=hash_password("merchant123456"),
-                display_name="商家运营", role="merchant"),
-        Account(id=new_id("acct"), username="demo", password_hash=hash_password("demo123456"),
-                display_name="演示用户", role="user"),
+        Account(
+            id=new_id("acct"),
+            username="admin",
+            password_hash=hash_password("admin123456"),
+            display_name="平台管理员",
+            role="admin",
+        ),
+        Account(
+            id=new_id("acct"),
+            username="merchant",
+            password_hash=hash_password("merchant123456"),
+            display_name="商家运营",
+            role="merchant",
+        ),
+        Account(
+            id=new_id("acct"),
+            username="user",
+            password_hash=hash_password("user123456"),
+            display_name="购物用户",
+            role="user",
+        ),
+        Account(
+            id=new_id("acct"),
+            username="demo",
+            password_hash=hash_password("demo123456"),
+            display_name="演示用户",
+            role="user",
+        ),
     ]
     db.add_all(accounts)
     db.commit()
@@ -120,16 +187,18 @@ def seed_catalog(db: Session) -> None:
     db.commit()
 
     for item in SEED_PRODUCTS:
-        db.add(Product(
-            id=new_id("prod"),
-            category_id=categories[item["category"]].id,
-            name=item["name"],
-            price=item["price"],
-            stock=item["stock"],
-            image_url=item["image_url"],
-            description=item["description"],
-            selling_points=item["selling_points"],
-        ))
+        db.add(
+            Product(
+                id=new_id("prod"),
+                category_id=categories[item["category"]].id,
+                name=item["name"],
+                price=item["price"],
+                stock=item["stock"],
+                image_url=item["image_url"],
+                description=item["description"],
+                selling_points=item["selling_points"],
+            )
+        )
     db.commit()
 
 

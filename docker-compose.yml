@@ -28,8 +28,13 @@ services:
     environment:
       MYSQL_DSN: mysql+pymysql://root:root@mysql:3306/mini_shop?charset=utf8mb4
       REDIS_URL: redis://redis:6379/0
+      DATASET_DIR: /app/local-data/ecommerce_agent_dataset
+    volumes:
+      - uploads:/app/uploads
+      - ./local-data:/app/local-data:ro
+      - ./eval/reports:/app/eval/reports
     ports:
-      - "8902:8900"
+      - "127.0.0.1:8902:8900"
     depends_on:
       mysql:
         condition: service_healthy
@@ -39,3 +44,4 @@ services:
 
 volumes:
   mysql_data:
+  uploads:
