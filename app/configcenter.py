@@ -15,6 +15,9 @@ DEFAULTS: dict[str, tuple[object, str]] = {
     "catalog.search_limit": (5, "商品检索返回条数"),
     "rate.limit_per_minute": (120, "限流：每窗口请求上限"),
     "context.max_tokens": (8000, "上下文 token 预算（含输出预留）"),
+    "agent.tool_mode": ("classic", "工具调度模式：classic（规则两跳）| fc（模型 function calling）"),
+    "tool.timeout_seconds": (5, "单个工具执行超时（秒）"),
+    "tool.cache_ttl_seconds": (60, "只读工具结果缓存 TTL（秒）"),
 }
 
 _cache: dict[str, object] = {}

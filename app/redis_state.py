@@ -5,6 +5,7 @@
 - 取消标记 SETEX 600s，跨实例可见；生成器轮询成本 ~0.1ms（本机）
 - Redis 不可用时自动降级进程内存（与项目"外部依赖必须可降级"的原则一致）
 """
+import json
 import logging
 import time
 
@@ -104,3 +105,24 @@ def clear_cancel(run_id: str) -> None:
         except Exception:  # noqa: BLE001
             pass
     _mem_cancels.pop(run_id, None)
+
+
+def get_json(key: str):
+    client = _client_or_none()
+    if client is None:
+        return None
+    try:
+        raw = client.get(key)
+        return json.loads(raw) if raw else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def set_json(key: str, value, ttl: int = 60) -> None:
+    client = _client_or_none()
+    if client is None:
+        return
+    try:
+        client.set(key, json.dumps(value, ensure_ascii=False), ex=max(1, int(ttl)))
+    except Exception:  # noqa: BLE001
+        pass

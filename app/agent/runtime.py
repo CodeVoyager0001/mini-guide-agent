@@ -11,7 +11,7 @@ from ..config import settings
 from ..db import new_id
 from ..models import AgentRun, AgentTraceEvent, Message, Product, StoredFile
 from ..rag import retriever
-from . import llm, memory, tool_policy, tools
+from . import llm, memory, tool_gateway, tool_schemas, tools
 from .guard import AnswerGuard
 from .planner import Plan, decide
 
@@ -62,13 +62,16 @@ def _thinking(run_id: str, step_id: str, title: str, status: str, order: int) ->
     })
 
 
-def _call_tool(trace: TraceWriter, intent: str, name: str, func, **kwargs):
-    """所有工具调用唯一入口：先过策略白名单，再执行，双写 trace。"""
-    if not tool_policy.is_allowed(intent, name):
-        trace.write("policy", "deny", tool=name, intent=intent)
-        raise RuntimeError(f"工具 {name} 不被意图 {intent} 允许")
-    trace.write("policy", "allow", tool=name, intent=intent)
-    return func(**kwargs)
+def _call_tool(db, /, trace: TraceWriter, intent: str, name: str, func, **kwargs):
+    """所有工具调用唯一入口：策略→缓存→超时/重试→结构化错误，全部在网关内完成。
+
+    db 声明为位置专属（/）：调用方 kwargs 里的 db=db 会原样透传给工具函数，不会与它冲突。
+    """
+    cache_params = {key: value for key, value in kwargs.items() if key != "db"}
+    return tool_gateway.call(
+        db=db, trace=trace, intent=intent, name=name,
+        cache_params=cache_params, runner=lambda: func(**kwargs),
+    )
 
 
 def _history_prompt(history: list[dict]) -> str:
@@ -179,13 +182,131 @@ def _guard_for_items(db: Session, items: list[dict]) -> AnswerGuard | None:
     return AnswerGuard(forbidden_names=catalog_names - allowed_names)
 
 
+def _stream_guide_fc(db: Session, run: AgentRun, user_message: Message, plan: Plan,
+                     history: list[dict], trace: TraceWriter) -> Iterator[str]:
+    """原生 Function Calling 模式：模型自己选工具、自己传参（含 2 步上限）。"""
+    yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "模型正在选择工具"})
+    yield _thinking(run.id, "fc.plan", "模型选择工具", "running", 2)
+    schemas = tool_schemas.schemas_for_intent("guide")
+    system_prompt = prompts.get("guide_system") + \
+        "\n你可以调用工具查询商品库；最多调用 2 步，信息足够后停止调用并直接回答用户。"
+    messages: list[dict] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message.content},
+    ]
+    trace.write("fc", "request", tools=[schema["function"]["name"] for schema in schemas],
+                model=configcenter.get("ai.planner_model", settings.ai_small_model))
+    products: list[dict] = []
+    used_tools: list[str] = []
+
+    for step in range(1, 4):
+        try:
+            assistant = llm.chat_tools(messages, schemas)
+        except Exception as exc:  # noqa: BLE001
+            trace.write("fc", "llm_error", error=str(exc))
+            break
+        tool_calls = assistant.get("tool_calls") or []
+        if not tool_calls:
+            messages.append({"role": "assistant", "content": assistant.get("content") or ""})
+            break
+        messages.append({"role": "assistant", "content": assistant.get("content") or "",
+                         "tool_calls": tool_calls})
+        for call in tool_calls:
+            name = (call.get("function") or {}).get("name", "")
+            raw_args = (call.get("function") or {}).get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except json.JSONDecodeError:
+                args = {}
+            yield _thinking(run.id, f"fc.tool.{name}", f"调用工具 {name}", "running", 2 + step)
+            trace.write("fc", "tool_call", step=step, name=name, args=args)
+            used_tools.append(name)
+            if name in tool_schemas.SCHEMAS:
+                runner = tool_gateway.fc_executor(name)
+                result = tool_gateway.call(
+                    db=db, trace=trace, intent="guide", name=name,
+                    cache_params=args, runner=lambda runner=runner, args=args: runner(db, args),
+                )
+            else:
+                result = tools.ToolResult(False, {"error": {
+                    "code": "unknown_tool", "message": f"未知工具 {name}", "retryable": False}})
+                trace.write("tool", "error", tool=name, error="unknown_tool")
+            if result.ok and name == "search_products":
+                products = result.data.get("items", [])
+            messages.append({
+                "role": "tool", "tool_call_id": call.get("id", ""),
+                "content": json.dumps(result.data, ensure_ascii=False)[:4000],
+            })
+            yield _thinking(run.id, f"fc.tool.{name}", f"调用工具 {name}", "done", 2 + step)
+
+    trace.write("fc", "done", tools=used_tools)
+    yield _thinking(run.id, "fc.plan", "模型选择工具", "done", 2)
+
+    if not products:
+        result = _call_tool(db, trace, "guide", "search_products", tools.search_products,
+                            db=db, category_name=plan.category_name, keywords=plan.keywords,
+                            budget=plan.budget,
+                            limit=configcenter.get_int("catalog.search_limit", 5))
+        if result.ok:
+            products = result.data.get("items", [])
+
+    fitted = token_budget.fit_context(
+        system=system_prompt, history=history, evidence=products,
+        max_tokens=configcenter.get_int("context.max_tokens", 8000),
+    )
+    trace.write("context", "trim", dropped_history=fitted.dropped_history,
+                dropped_evidence=fitted.dropped_evidence,
+                estimated_tokens=fitted.estimated_tokens,
+                system_over_budget=fitted.system_over_budget)
+    items = fitted.evidence
+    fallback_answer, followups = _compose_answer(plan, items)
+    blocks = [{"type": "product_cards", "items": items}]
+    yield sse_frame("block_delta", {"type": "block_delta", "run_id": run.id, "block": blocks[0]})
+
+    final_messages = messages + [{
+        "role": "user",
+        "content": "请基于以上工具结果，用简体中文、80字以内回答用户：先结论，再一句理由，"
+                   "最后一句下一步建议。禁止提及工具结果之外的商品。",
+    }]
+    guard = _guard_for_items(db, items)
+    collected: list[str] = []
+    try:
+        for delta in llm.stream_messages(final_messages):
+            if is_canceled(run.id):
+                break
+            piece = guard.feed(delta) if guard else delta
+            if piece:
+                collected.append(piece)
+                yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": piece})
+        if guard:
+            tail = guard.flush()
+            if tail:
+                collected.append(tail)
+                yield sse_frame("text_delta", {"type": "text_delta", "run_id": run.id, "delta": tail})
+    except Exception as exc:  # noqa: BLE001
+        trace.write("answer", "llm_error", error=str(exc))
+        if not collected:
+            yield from _stream_text_and_end(db, run, trace, fallback_answer, blocks, followups)
+            return
+    if guard and guard.blocked:
+        trace.write("answer", "guard_blocked", blocked=sorted(set(guard.blocked)))
+    answer = "".join(collected).strip() or fallback_answer
+    yield from _persist_and_end(db, run, trace, answer, blocks, followups,
+                                model=configcenter.get("ai.chat_model", settings.ai_large_model))
+
+
 def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
                   history: list[dict], trace: TraceWriter) -> Iterator[str]:
+    mode = configcenter.get("agent.tool_mode", "classic")
+    trace.write("planner", "tool_mode", mode=mode)
+    if mode == "fc" and llm.enabled():
+        yield from _stream_guide_fc(db, run, user_message, plan, history, trace)
+        return
     # ReAct 第 1 步：检索商品
     yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在检索商品库"})
     yield _thinking(run.id, "tool.search_products", "检索商品库", "running", 2)
     result = _call_tool(
-        trace, plan.intent, "search_products", tools.search_products,
+        db, trace, plan.intent, "search_products", tools.search_products,
         db=db, category_name=plan.category_name, keywords=plan.keywords, budget=plan.budget,
         limit=configcenter.get_int("catalog.search_limit", 5),
     )
@@ -200,7 +321,7 @@ def _stream_guide(db: Session, run: AgentRun, user_message: Message, plan: Plan,
         yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在读取商品详情"})
         yield _thinking(run.id, "tool.get_product", "读取首选商品详情", "running", 3)
         detail = _call_tool(
-            trace, plan.intent, "get_product", tools.get_product,
+            db, trace, plan.intent, "get_product", tools.get_product,
             db=db, product_id=items[0]["product_id"],
         )
         trace.write("tool", "tool_call", tool="get_product", args={"product_id": items[0]["product_id"]})
@@ -237,10 +358,12 @@ def _stream_knowledge(db: Session, run: AgentRun, user_message: Message,
                       history: list[dict], trace: TraceWriter) -> Iterator[str]:
     yield sse_frame("status", {"type": "status", "run_id": run.id, "stage": "tools", "text": "正在检索知识库"})
     yield _thinking(run.id, "tool.search_knowledge", "检索知识库", "running", 2)
-    results = _call_tool(
-        trace, "knowledge_qa", "search_knowledge", retriever.search,
-        db=db, query=user_message.content, top_k=configcenter.get_int("rag.top_k", settings.rag_top_k),
+    knowledge_result = _call_tool(
+        db, trace, "knowledge_qa", "search_knowledge",
+        lambda **kw: tools.ToolResult(True, {"items": retriever.search(db, kw["query"], kw["top_k"])}),
+        query=user_message.content, top_k=configcenter.get_int("rag.top_k", settings.rag_top_k),
     )
+    results = knowledge_result.data.get("items", [])
     trace.write("tool", "tool_call", tool="search_knowledge",
                 args={"query": user_message.content, "top_k": configcenter.get_int("rag.top_k", settings.rag_top_k)})
     trace.write("tool", "tool_observation", tool="search_knowledge", count=len(results),
@@ -298,7 +421,7 @@ def _stream_add_to_cart(db: Session, run: AgentRun, user_message: Message,
 
     yield _thinking(run.id, "tool.add_to_cart", f"加入购物车：{product.name}", "running", 2)
     result = _call_tool(
-        trace, "add_to_cart", "add_to_cart", tools.add_to_cart,
+        db, trace, "add_to_cart", "add_to_cart", tools.add_to_cart,
         db=db, account_id=run.account_id, product_id=product.id, quantity=1,
     )
     trace.write("tool", "tool_call", tool="add_to_cart", args={"product_id": product.id, "quantity": 1})
@@ -329,7 +452,7 @@ def _stream_image_search(db: Session, run: AgentRun, user_message: Message,
 
     trace.write("tool", "tool_call", tool="search_by_image", args={"file_id": file_id})
     result = _call_tool(
-        trace, "image_search", "search_by_image", tools.search_by_image,
+        db, trace, "image_search", "search_by_image", tools.search_by_image,
         db=db, file_path=record.path, top_k=3,
     )
     items = result.data.get("items", [])

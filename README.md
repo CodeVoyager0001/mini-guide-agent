@@ -29,6 +29,8 @@ API 契约对齐参考项目（xzxg-shop），但实现与代码完全独立。
 - 容器化：Dockerfile + docker-compose（api + mysql + redis），`docker compose up -d --build` 一键起全栈（宿主端口 8902）
 - MCP：`scripts/mcp_server.py` 以 stdio + JSON-RPC 暴露 4 个只读工具，`scripts/mcp_client.py` 演示 initialize → tools/list → tools/call
 - Token 预算器：拼上下文前估算并裁剪（system 保底 → history 旧的先丢 → evidence 低分先丢），trace 记录 context.trim
+- 工具网关：策略→缓存→超时→重试→结构化错误唯一入口；只读工具才允许重试（写工具绝不重试）；只读结果 60s Redis 缓存（trace cache.hit/miss）
+- 原生 Function Calling：`agent.tool_mode=fc` 时由模型自选工具与参数（含 2 步上限），classic 模式保留规则两跳；两者共用同一工具网关
 - 幂等：`client_message_id` 重复提交返回已有结果
 
 ## 架构

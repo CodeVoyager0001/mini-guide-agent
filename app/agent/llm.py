@@ -53,12 +53,41 @@ def chat_json(system: str, user: str, model: str | None = None) -> dict:
     return _loads_json(content)
 
 
-def chat_stream(system: str, user: str, model: str | None = None):
-    """逐段产出模型输出文本（上游流式）。异常由调用方捕获并降级。"""
+def chat_tools(messages: list[dict], tools_schema: list[dict], model: str | None = None,
+               temperature: float = 0.0) -> dict:
+    """原生 Function Calling：返回 assistant message（可能含 tool_calls）。"""
+    payload = {
+        "model": model or configcenter.get("ai.planner_model", settings.ai_small_model),
+        "messages": messages,
+        "tools": tools_schema,
+        "tool_choice": "auto",
+        "temperature": temperature,
+    }
+    data = _post_chat(payload)
+    return data["choices"][0]["message"]
+
+
+def _iter_stream(response):
+    for raw_line in response:
+        line = raw_line.decode("utf-8").strip()
+        if not line.startswith("data:"):
+            continue
+        chunk = line[len("data:"):].strip()
+        if chunk == "[DONE]":
+            break
+        try:
+            delta = json.loads(chunk)["choices"][0]["delta"].get("content")
+        except (KeyError, IndexError, json.JSONDecodeError):
+            continue
+        if delta:
+            yield delta
+
+
+def stream_messages(messages: list[dict], model: str | None = None, temperature: float = 0.4):
     payload = {
         "model": model or configcenter.get("ai.chat_model", settings.ai_large_model),
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "temperature": 0.4,
+        "messages": messages,
+        "temperature": temperature,
         "stream": True,
     }
     request = urllib.request.Request(
@@ -69,16 +98,12 @@ def chat_stream(system: str, user: str, model: str | None = None):
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {settings.ai_api_key}")
     with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
-        for raw_line in response:
-            line = raw_line.decode("utf-8").strip()
-            if not line.startswith("data:"):
-                continue
-            chunk = line[len("data:"):].strip()
-            if chunk == "[DONE]":
-                break
-            try:
-                delta = json.loads(chunk)["choices"][0]["delta"].get("content")
-            except (KeyError, IndexError, json.JSONDecodeError):
-                continue
-            if delta:
-                yield delta
+        yield from _iter_stream(response)
+
+
+def chat_stream(system: str, user: str, model: str | None = None):
+    """逐段产出模型输出文本（单轮 system+user 的便捷包装）。"""
+    yield from stream_messages(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        model=model,
+    )
