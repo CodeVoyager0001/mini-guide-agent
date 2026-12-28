@@ -132,3 +132,23 @@ docker compose exec api python scripts/index_vectors.py --kind all
 - MEMORY_LLM=1、已有模型可用且用户开启自动学习时，后台可将符合条件的导购消息发给模型提取白名单商品特性。配置远程 EMBED_URL 后记忆向量化会发送偏好及查询文本。请先确认外部数据使用范围。敏感词、否定句和代购场景通过规则识别，存在误判，勿提交敏感信息。
 - [管理 API](app/routers/memory_routes.py) 使用现有普通用户认证。GET /api/v1/memory 查看，POST 新增，PATCH 设置 enabled 与 learn，DELETE 清空。单条更新删除使用 /api/v1/memory/{id}。新增和修改字段为 category、kind、value。品类使用通用或鞋、手机等标准名，类型支持 size、budget、like、avoid、feature。
 - 运行 python -m pytest -q 做回归测试。运行 python -m eval.memory_benchmark 在独立 SQLite 进程中测固定样例的精确匹配、微平均 Precision@6、Recall@6 与本地单次召回耗时。该小样本结果不代表生产性能或真实用户推荐转化。
+
+## 扩充到 300 件演示商品
+
+使用 [xzxg-shop 固定版本的参考目录](https://github.com/LYP-leo/xzxg-shop/tree/fcd509b37fed4adba1c888fa7766b25bc22f070e/quality/data/ecommerce_agent_dataset)。新增 294 件，含图片、973 个 SKU、商品说明、FAQ、样例评价与规格知识。价格和评价用于演示，非实时市场报价或本站真实交易反馈。库存默认为每个新规格 30 件。已有库的最终数量取决于原有记录及重复 ID。
+
+在已初始化的同一数据库环境中执行。请先备份数据库并确认 m_demo 商家存在。数据集与可访问图片均留在 local-data 下，API 与脚本须共享 DATASET_DIR。仓库不提交数据库、用户数据或第三方原始图片。
+
+~~~powershell
+# 已有本地数据集时可跳过下载，将下一行的输入目录换成本地目录
+python scripts/fetch_catalog.py
+python scripts/expand_catalog.py local-data/reference-source --stock 30
+# 与 API 进程保持相同的向量服务、前缀及嵌入配置
+$env:MILVUS_URL="http://127.0.0.1:19530"
+python scripts/index_vectors.py --kind all
+python -c "from app.db import SessionLocal;from app.storage import build_product_index;db=SessionLocal();print(len(build_product_index(db)));db.close()"
+~~~
+
+下载器从固定版本归档中只解包商品目录，并校验规范化文件摘要。追加脚本按商品 ID 跳过已有记录，拒绝覆盖不同内容的图片，依据真实文件格式生成可访问地址。保留 local-data/ecommerce_agent_dataset 下的文件，迁移服务器时将这个目录和数据库一同迁移。索引命令对商品、知识、图片执行批量 upsert，不清空用户记忆集合。更换向量模型时请切换新前缀并规划原有记忆索引迁移。
+
+**验收方法**　用无偏好的测试账号新建会话，输入「推荐一双跑鞋」，记录商品卡顺序。输入「记住我喜欢HOKA的跑鞋」，退出重新登录，新建会话重复原问题。输入「忘记HOKA」，再次新建会话比较。本人明确输入的预算优先，偏好只影响排序。查询「Nike Pegasus 41 跑鞋有哪些尺码和规格？」时，单一匹配商品的规格枚举直接读取在售 SKU，按组合与价格展示。商品页可按商品名、品牌、分类及最高价筛选。商品图片按 IP 单独限流，配置项 rate.catalog_images_per_minute 默认 600。

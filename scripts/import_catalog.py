@@ -39,8 +39,20 @@ def documents(row):
             f"{r['nickname']}，评分 {r['rating']}：{r['content']}",
         )
 
+    for start in range(0, len(row.get("skus", [])), 6):
+        group = row["skus"][start : start + 6]
+        details = [
+            " / ".join(str(v) for v in item["properties"].values()) + f" ¥{item['price']}"
+            for item in group
+        ]
+        yield (
+            f"spec_{start // 6:02d}",
+            title + " 可选规格与价格",
+            title + "：" + "；".join(details) + "。库存及成交价以实时商品详情为准。",
+        )
 
-def run(db, folder, merchant="m_demo", initial_stock=30):
+
+def run(db, folder, merchant="m_demo", initial_stock=30, *, append_only=False):
     counts = Counter()
     paths = sorted(folder.glob("*/data/*.json"))
     if not paths:
@@ -55,6 +67,16 @@ def run(db, folder, merchant="m_demo", initial_stock=30):
         pid = r["product_id"]
         if not re.fullmatch(r"[\w-]{1,25}", pid):
             raise ValueError("商品编号无效")
+        if append_only:
+            if db.get(Product, pid):
+                counts["existing"] += 1
+                continue
+            if any(db.get(SKU, item["sku_id"]) for item in r.get("skus", [])):
+                raise ValueError("规格编号已占用 " + pid)
+            for suffix, _, _ in documents(r):
+                cid = pid + "_ck_" + suffix
+                if db.get(KnowledgeDoc, cid) or db.get(KnowledgeChunk, cid):
+                    raise ValueError("知识编号已占用 " + cid)
         name = r["category"]
         if name not in categories:
             categories[name] = Category(id=new_id("cat"), name=name)
@@ -74,6 +96,14 @@ def run(db, folder, merchant="m_demo", initial_stock=30):
         p.description = r["rag_knowledge"]["marketing_description"]
         p.selling_points = [r["sub_category"], p.brand] if p.brand else [r["sub_category"]]
         p.attributes = {"sub_category": r["sub_category"], "tags": [name, r["sub_category"]]}
+        sizes = {
+            str(v).removesuffix("码")
+            for item in r.get("skus", [])
+            for k, v in item["properties"].items()
+            if k in ("鞋码", "尺码")
+        }
+        if sizes:
+            p.attributes = {**p.attributes, "sizes": sorted(sizes)}
         db.flush()
         counts["products"] += 1
         variants = []
@@ -108,7 +138,8 @@ def run(db, folder, merchant="m_demo", initial_stock=30):
             cid = pid + "_ck_" + suffix
             db.merge(KnowledgeChunk(id=cid, doc_id=cid, seq=0, text=text))
         db.flush()
-    catalog.changed(db)
+    if counts["products"]:
+        catalog.changed(db)
     db.commit()
     return dict(counts)
 

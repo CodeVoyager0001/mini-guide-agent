@@ -351,11 +351,17 @@ def recall(db, uid, q):
 def boost(product, text, prefs):
     score = 0
     for k, v in prefs:
-        found = any(term.lower() in text.lower() for term in [v, *tools.ALIASES.get(v, [])])
+        terms = {v.lower(), *tools.ALIASES.get(v, [])}
+        terms.update(alias for alias, values in tools.ALIASES.items() if v.lower() in values)
+        brand = (getattr(product, "brand", "") or "").lower()
+        found = any(term.lower() in text.lower() for term in terms)
+        if k == "like" and brand in terms:
+            score += 3
+            continue
         if k == "budget":
             score += 1 if float(product.price) <= float(v) else -1
         elif k == "size":
-            score += 1 if v in str(product.attributes or {}) else 0
+            score += 1 if v in map(str, (product.attributes or {}).get("sizes", [])) else 0
         elif found:
             score += dict(avoid=-6, behavior=0.4, interest=0.35, feature=1, like=2).get(k, 0)
     return score

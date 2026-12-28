@@ -443,3 +443,12 @@ def test_learning_controls(shop):
     assert shop.call("/memory")["items"][0]["value"]=="44"
     shop.call("/memory",method="DELETE")
     assert not shop.call("/memory")["learn"]
+
+
+def test_catalog_images_have_separate_quota(shop, monkeypatch):
+    calls = []
+    monkeypatch.setattr(main.rate_limiter, "allow", lambda key, limit: calls.append((key,limit)) or True)
+    shop.client.get(BASE + "/assets/ecommerce_agent_dataset/missing.jpg")
+    shop.client.get(BASE + "/products")
+    assert calls[0][0] != calls[1][0]
+    assert calls[0][1] == 600

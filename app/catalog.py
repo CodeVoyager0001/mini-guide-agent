@@ -92,3 +92,28 @@ def ensure_legacy_catalog(db):
     else:
         version.version += 1
     db.commit()
+
+
+def live_options(db, pid):
+    """Group actual rows without inventing a Cartesian product of specs."""
+    from collections import defaultdict
+    import re
+
+    groups = defaultdict(list)
+    for sku in skus(db, pid):
+        if sku.stock <= 0:
+            continue
+        specs = sku.specs or {}
+        size = specs.get("鞋码") or specs.get("尺码")
+        variant = " / ".join(str(v) for k, v in specs.items() if k not in ("鞋码", "尺码"))
+        groups[(variant or ("尺码" if size else sku.name), sku.price)].append(str(size or ""))
+
+    def order(value):
+        num = re.search(r"\d+(?:\.\d+)?", value)
+        return (float(num[0]) if num else 0, value)
+
+    lines = []
+    for (variant, price), sizes in groups.items():
+        options = "、".join(sorted(set(filter(None, sizes)), key=order))
+        lines.append(f"{variant} · ¥{price}" + (f"：{options}" if options else ""))
+    return lines

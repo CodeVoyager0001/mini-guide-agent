@@ -107,6 +107,10 @@ async def request_pipeline(request: Request, call_next):
         limit = configcenter.get_int(
             "rate.limit_per_minute", settings.rate_limit_per_minute
         )
+        # Static catalogue thumbnails should not exhaust the chat/login quota.
+        if request.method in {"GET","HEAD"} and path.startswith("/api/v1/assets/ecommerce_agent_dataset/"):
+            key = "catalog-images:" + (request.client.host if request.client else "unknown")
+            limit = configcenter.get_int("rate.catalog_images_per_minute", 600)
         if not rate_limiter.allow(hashlib.sha256(key.encode()).hexdigest(), limit):
             return error_response(
                 429, "rate_limited", "请求过于频繁，请稍后再试", request_id

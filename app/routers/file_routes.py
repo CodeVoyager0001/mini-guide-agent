@@ -86,7 +86,7 @@ def avatar(fid: str, db: DB):
 @router.get("/assets/ecommerce_agent_dataset/{path:path}")
 def asset(path: str):
     try:
-        return FileResponse(storage.dataset_asset(path))
+        return FileResponse(storage.dataset_asset(path), headers={"Cache-Control": "public, max-age=3600"})
     except ValueError:
         raise api_error(404, "asset_not_found", "图片不存在")
 

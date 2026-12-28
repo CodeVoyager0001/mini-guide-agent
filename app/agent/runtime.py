@@ -436,6 +436,14 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
             else "可以换个关键词或调整预算后再找。"
         )
         follow = suggestions([])
+    if len(items) == 1 and re.search(r"有哪些.{0,6}(?:尺码|规格|鞋码|配色)|(?:尺码|规格|鞋码|配色).{0,4}(?:有哪些|有哪几|可选|在售)", q):
+        from ..catalog import live_options
+
+        options = live_options(db, items[0]["product_id"])
+        if options:
+            trace.write("catalog", "live_options", groups=len(options))
+            text = f"《{items[0]['name']}》当前有货的规格（以结算时库存为准）\n" + "\n".join(options)
+            return text, blocks, follow, None
     if docs:
         text += "\n" + "\n".join(f"{d['text']}（来源《{d['title']}》）" for d in docs)
         blocks.append(

@@ -37,17 +37,29 @@ function input(label, value = "") {
   return field;
 }
 
-async function products(view, query = "", page = 1) {
-  const result = await api("/products?page_size=12&page=" + page + "&keyword=" + encodeURIComponent(query));
+async function products(view, query = "", page = 1, category = "", budget = "") {
+  const params = new URLSearchParams({page_size:12, page, keyword:query, category_id:category});
+  if (budget) params.set("budget",budget);
+  const [result, groups] = await Promise.all([api("/products?"+params),api("/categories")]);
   const search = input("商品名或品牌", query);
-  const submit = () => showPage("products", search.value);
-  search.onkeydown = e => { if (e.key === "Enter") submit(); };
-  view.append(row(search,action("搜索",submit)));
+  const cap = input("最高价",budget);
+  cap.type = "number"; cap.min = "0";
+  const group = elem("select");
+  group.setAttribute("aria-label","商品分类");
+  group.add(new Option("全部分类",""));
+  groups.items.forEach(g=>group.add(new Option(g.name,g.category_id)));
+  group.value=category;
+  const submit = () => showPage("products",search.value.trim(),1,group.value,cap.value);
+  for(const field of [search,cap]) field.onkeydown=e=>{if(e.key==="Enter")submit()};
+  group.onchange=submit;
+  view.append(row(search,action("搜索",submit)),row(group,cap,action("重置",()=>showPage("products"))));
+  view.append(elem("p","","共 "+result.total+" 件 · 第 "+page+" / "+Math.max(1,Math.ceil(result.total/12))+" 页"));
   renderCards(view, {type:"product_cards", items:result.items});
   if (!result.total) view.append("没有匹配的商品");
   const controls = row();
-  if (page > 1) controls.append(action("上一页", () => showPage("products",query,page-1)));
-  if (page * 12 < result.total) controls.append(action("下一页", () => showPage("products",query,page+1)));
+  const turn = n=>showPage("products",query,n,category,budget);
+  if (page > 1) controls.append(action("上一页", () => turn(page-1)));
+  if (page * 12 < result.total) controls.append(action("下一页", () => turn(page+1)));
   view.append(controls);
 }
 
