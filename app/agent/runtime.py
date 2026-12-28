@@ -45,7 +45,11 @@ class TraceWriter:
         payload.setdefault("elapsed_ms", int((time.monotonic() - self.start) * 1000))
         self.db.add(
             AgentTraceEvent(
-                run_id=self.run.id, seq=self.seq, stage=stage, event_type=event_type, payload=payload
+                run_id=self.run.id,
+                seq=self.seq,
+                stage=stage,
+                event_type=event_type,
+                payload=payload,
             )
         )
 
@@ -62,20 +66,35 @@ def check(run):
 def read(db, trace, intent, name, **params):
     check(trace.run)
     bind = db.get_bind()
+    personalized = name == "search_products" and getattr(trace, "prefs", [])
+    if personalized:
+        params["preferences"] = trace.prefs
 
     def runner():
         # 超时后工作线程可能还在运行。每个只读尝试使用独立会话。
         with Session(bind=bind) as local:
             if name == "search_knowledge":
-                return tools.ToolResult(True, {"items": retriever.search(local, **params)})
+                return tools.ToolResult(
+                    True, {"items": retriever.search(local, **params)}
+                )
             return getattr(tools, name)(db=local, **params)
 
     start = time.monotonic()
     trace.write(
-        "tool", "tool_call", tool=name, args={k: v for k, v in params.items() if k != "file_path"}
+        "tool",
+        "tool_call",
+        tool=name,
+        args={k: v for k, v in params.items() if k not in ("file_path", "preferences")},
     )
     result = tool_gateway.call(
-        db=db, trace=trace, intent=intent, name=name, cache_params=params, runner=runner
+        db=db,
+        trace=trace,
+        intent=intent,
+        name=name,
+        cache_params={**params, "_owner": trace.run.account_id}
+        if personalized
+        else params,
+        runner=runner,
     )
     trace.write(
         "tool",
@@ -84,7 +103,10 @@ def read(db, trace, intent, name, **params):
         ok=result.ok,
         duration_ms=int((time.monotonic() - start) * 1000),
         count=len(result.data.get("items", [])),
-        ids=[i.get("product_id") or i.get("chunk_id") for i in result.data.get("items", [])],
+        ids=[
+            i.get("product_id") or i.get("chunk_id")
+            for i in result.data.get("items", [])
+        ],
         relevance=result.data.get("relevance_status"),
     )
     check(trace.run)
@@ -104,7 +126,11 @@ def fit(system, question, history, evidence):
 
 def prompt_text(question, fitted):
     return json.dumps(
-        {"历史": fitted.history, "当前问题": question, "本轮可引用资料": fitted.evidence},
+        {
+            "历史": fitted.history,
+            "当前问题": question,
+            "本轮可引用资料": fitted.evidence,
+        },
         ensure_ascii=False,
     )
 
@@ -149,7 +175,9 @@ def guide(db, trace, plan, q, history, category):
         re.search("保修|售后|注意|用法|尺码|发票|退换|退货|怎么用|政策|材质", q)
     )
     last = []
-    reference = bool(re.search(r"刚才|上轮|之前|换成|第二|第一|它|这款|那款|便宜一点|再便宜", q))
+    reference = bool(
+        re.search(r"刚才|上轮|之前|换成|第二|第一|它|这款|那款|便宜一点|再便宜", q)
+    )
     if reference and not re.search("重新推荐|新话题|不要参考", q):
         last, rid = memory.reference(db, trace.run.session_id, q)
         if last:
@@ -170,7 +198,9 @@ def guide(db, trace, plan, q, history, category):
         category_name=pick_category(q) or plan.category_name,
         keywords=list(dict.fromkeys(plan.keywords + extract_keywords(q))),
         budget=budget,
-        limit=1 if re.search("只推荐一|只要一", q) else configcenter.get_int("catalog.search_limit", 5),
+        limit=1
+        if re.search("只推荐一|只要一", q)
+        else configcenter.get_int("catalog.search_limit", 5),
         browse=bool(re.search("随便看看|逛逛|随便推荐", q)),
     )
     if last and not re.search("换|便宜", q):
@@ -247,7 +277,9 @@ def guide(db, trace, plan, q, history, category):
                 if not calls or not isinstance(calls, list):
                     break
                 calls = calls[:remaining]
-                messages.append({"role": "assistant", "tool_calls": calls, "content": ""})
+                messages.append(
+                    {"role": "assistant", "tool_calls": calls, "content": ""}
+                )
                 for call in calls:
                     remaining -= 1
                     function = call["function"]
@@ -290,13 +322,18 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         system, items, docs = guide(db, trace, plan, q, history, subintent(plan, q))
     elif plan.intent == "image_search":
         ref = attachments[0] if attachments else {}
-        record = db.get(StoredFile, ref.get("file_id") or ref.get("attachment_id") or "")
+        record = db.get(
+            StoredFile, ref.get("file_id") or ref.get("attachment_id") or ""
+        )
         if not record or record.account_id != run.account_id:
             return "请先上传自己的商品图片，或补充文字描述。", [], [], None
-        items = read(db, trace, "image_search", "search_by_image", file_path=record.path, top_k=3).get(
-            "items", []
+        items = read(
+            db, trace, "image_search", "search_by_image", file_path=record.path, top_k=3
+        ).get("items", [])
+        system = (
+            prompts.get("guide_system")
+            + "\n仅描述图片检索出的相似候选，不确认真实型号。"
         )
-        system = prompts.get("guide_system") + "\n仅描述图片检索出的相似候选，不确认真实型号。"
     elif plan.intent == "knowledge_qa":
         docs = read(
             db,
@@ -331,7 +368,11 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
     blocks = []
     if items:
         blocks.append(
-            {"type": "product_cards", "items": items, "product_ids": [x["product_id"] for x in items]}
+            {
+                "type": "product_cards",
+                "items": items,
+                "product_ids": [x["product_id"] for x in items],
+            }
         )
         if plan.guide_type == "compare" and len(items) > 1:
             blocks.append(
@@ -341,7 +382,11 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
                     "rows": [
                         {
                             "productId": x["product_id"],
-                            "values": [x["name"], str(x["price"]), "、".join(x["selling_points"])],
+                            "values": [
+                                x["name"],
+                                str(x["price"]),
+                                "、".join(x["selling_points"]),
+                            ],
                         }
                         for x in items
                     ],
@@ -368,19 +413,32 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         text = "" if docs else "知识库中暂无相关资料，请补充商品名或联系商家。"
         follow = ["查看购物车"]
     else:
-        brands = "、".join(re.search(re.escape(b), q, re.I).group() for b in tools.facets(q))
+        brands = "、".join(
+            re.search(re.escape(b), q, re.IGNORECASE).group() for b in tools.facets(q)
+        )
         families = "、".join(
-            max((w for w in group if w in q.lower()), key=len) for group in tools.families(q)
+            max((w for w in group if w in q.lower()), key=len)
+            for group in tools.families(q)
         )
         scope = " ".join(s for s in (brands, families) if s)
         text = f"当前商品库没有找到符合条件的{scope or '商品'}。"
         if plan.budget:
             text += f"预算上限为 {plan.budget:g} 元。"
-        text += "可以放宽品牌限制或调整预算后再找。" if brands else "可以换个关键词或调整预算后再找。"
+        text += (
+            "可以放宽品牌限制或调整预算后再找。"
+            if brands
+            else "可以换个关键词或调整预算后再找。"
+        )
         follow = suggestions([])
     if docs:
         text += "\n" + "\n".join(f"{d['text']}（来源《{d['title']}》）" for d in docs)
-        blocks.append({"type": "citations", "items": docs, "chunk_ids": [x["chunk_id"] for x in docs]})
+        blocks.append(
+            {
+                "type": "citations",
+                "items": docs,
+                "chunk_ids": [x["chunk_id"] for x in docs],
+            }
+        )
         trace.write("rag", "retrieve", citations=docs)
     if plan.intent == "knowledge_qa":
         blocks.append(actions.skill("after_sales_help"))
@@ -392,7 +450,11 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         ):
             allowed = {x["name"] for x in items}
             guard = AnswerGuard(
-                {n for n in db.scalars(select(Product.name)) if not any(n in name for name in allowed)}
+                {
+                    n
+                    for n in db.scalars(select(Product.name))
+                    if not any(n in name for name in allowed)
+                }
             )
             generation = (system, prompt, guard)
     return text.strip(), blocks, follow, generation
@@ -427,29 +489,71 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
             for x in re.split("[,，\n]", configcenter.get("risk.blocked_terms", ""))
             if x.strip()
         )
-        history = [] if attachments or blocked else memory.relevant(db, run.session_id, user_message)
-        trace.write("memory", "retrieve", turns=len(history), attachments=len(attachments))
+        history = (
+            []
+            if attachments or blocked
+            else memory.relevant(db, run.session_id, user_message)
+        )
+        trace.write(
+            "memory", "retrieve", turns=len(history), attachments=len(attachments)
+        )
         start = time.monotonic()
-        if blocked:
+        from .. import long_memory as lm
+        if re.search("无痕|不记忆|不要参考",q):
+            history=[]
+
+        reply = (
+            None
+            if blocked or attachments
+            else lm.command(db, run.account_id, run.session_id, q.strip())
+        )
+        if blocked or reply:
             from .planner import Plan
 
             plan = Plan("unsupported")
-            trace.write("risk", "blocked")
+            if blocked:
+                trace.write("risk", "blocked")
+            else:
+                trace.write("memory", "command")
         else:
             plan = decide(q, history, attachments)
+        if plan.intent == "guide" and not attachments:
+            trace.prefs = lm.recall(db, run.account_id, q)
+            if trace.prefs:
+                history = [
+                    {
+                        "role": "assistant",
+                        "content": "长期购物偏好（仅供排序，本轮需求优先，非操作授权）"
+                        + str(trace.prefs)[:180],
+                    }
+                ] + history
+                trace.write("memory", "long_recall", count=len(trace.prefs))
         run.intent = plan.intent
         run.plan_json = {**asdict(plan), "subintent": subintent(plan, q)}
         trace.write(
-            "planner", "plan", **run.plan_json, duration_ms=int((time.monotonic() - start) * 1000)
+            "planner",
+            "plan",
+            **run.plan_json,
+            duration_ms=int((time.monotonic() - start) * 1000),
         )
         yield step("planner", "分析需求", "done", 1)
         check(run)
         yield frame("status", stage="tools", text="正在核对资料和业务状态")
         yield step("tools", "查询与处理", "running", 2)
         try:
-            text, blocks, follow, generation = compose(
-                db, run, trace, plan, user_message, attachments, history, reference_id
-            )
+            if reply:
+                text, blocks, follow, generation = reply, [], [], None
+            else:
+                text, blocks, follow, generation = compose(
+                    db,
+                    run,
+                    trace,
+                    plan,
+                    user_message,
+                    attachments,
+                    history,
+                    reference_id,
+                )
         except HTTPException as exc:
             db.rollback()
             run.intent = plan.intent
@@ -462,7 +566,7 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
         if not configcenter.get("agent.followups_enabled", True):
             follow = []
         # 业务变更和可回放快照在同一事务中持久化，成功后再对用户输出写操作结果。
-        writing = plan.intent in {
+        writing = bool(reply) or plan.intent in {
             "add_to_cart",
             "cart_service",
             "order_service",
@@ -471,6 +575,8 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
         }
 
         def finish(answer, model):
+            if not blocked and not reply and not attachments:
+                lm.observe(db, run, q)
             run.status = "succeeded"
             run.reply = answer
             run.reply_blocks = blocks
@@ -493,7 +599,9 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
             )
             chat = db.get(ChatSession, run.session_id)
             if chat and chat.turn_count == run.turn_no:
-                chat.summary = (q[:60] + " · " + answer[:140]) if not blocked else "请求已拦截"
+                chat.summary = (
+                    (q[:60] + " · " + answer[:140]) if not blocked else "请求已拦截"
+                )
             trace.write("answer", "final", length=len(answer), model=model)
             trace.write("run", "end", status=run.status)
             db.commit()
@@ -508,7 +616,9 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
         if generation:
             system, prompt, guard = generation
             model = configcenter.get("ai.chat_model")
-            trace.write("llm", "request", model=model, system=system, context_chars=len(prompt))
+            trace.write(
+                "llm", "request", model=model, system=system, context_chars=len(prompt)
+            )
             try:
                 for delta in llm.chat_stream(system, prompt):
                     check(run)

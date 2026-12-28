@@ -22,6 +22,7 @@ from .routers import (
     auth_routes,
     cart_routes,
     file_routes,
+    memory_routes,
     observability,
     operations,
     product_routes,
@@ -46,7 +47,9 @@ class RateLimiter:
 rate_limiter = RateLimiter()
 
 
-def error_response(status: int, code: str, message: str, request_id: str) -> JSONResponse:
+def error_response(
+    status: int, code: str, message: str, request_id: str
+) -> JSONResponse:
     return JSONResponse(
         status_code=status,
         content={"code": code, "message": message, "request_id": request_id},
@@ -62,7 +65,18 @@ async def lifespan(app: FastAPI):
     if settings.seed_on_start:
         with SessionLocal() as db:
             seed(db)
-    yield
+    import threading
+
+    from .memory_worker import worker
+
+    stop = threading.Event()
+    task = threading.Thread(target=worker, args=(stop,), daemon=True)
+    task.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        task.join(timeout=2)
 
 
 app = FastAPI(title="Mini Agent Shop", lifespan=lifespan)
@@ -76,16 +90,26 @@ async def request_pipeline(request: Request, call_next):
     if request.method in {"POST", "PUT", "PATCH"}:
         length = request.headers.get("Content-Length")
         if length and length.isdigit() and int(length) > settings.body_limit_bytes:
-            return error_response(413, "payload_too_large", "请求体超过大小限制", request_id)
+            return error_response(
+                413, "payload_too_large", "请求体超过大小限制", request_id
+            )
 
     path = request.url.path
-    if request.method != "OPTIONS" and path != "/api/v1/health" and not path.startswith("/api/v1/eval/"):
+    if (
+        request.method != "OPTIONS"
+        and path != "/api/v1/health"
+        and not path.startswith("/api/v1/eval/")
+    ):
         key = request.headers.get("Authorization") or (
             request.client.host if request.client else "unknown"
         )
-        limit = configcenter.get_int("rate.limit_per_minute", settings.rate_limit_per_minute)
+        limit = configcenter.get_int(
+            "rate.limit_per_minute", settings.rate_limit_per_minute
+        )
         if not rate_limiter.allow(hashlib.sha256(key.encode()).hexdigest(), limit):
-            return error_response(429, "rate_limited", "请求过于频繁，请稍后再试", request_id)
+            return error_response(
+                429, "rate_limited", "请求过于频繁，请稍后再试", request_id
+            )
 
     started = time.perf_counter()
     response = await call_next(request)
@@ -108,7 +132,9 @@ async def request_pipeline(request: Request, call_next):
 
 
 # CORS 最后添加 → 位于最外层，401/429 等错误响应也带跨域头
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -118,18 +144,24 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         code, message = detail.get("code", "error"), detail.get("message", "")
     else:
         code, message = "http_error", str(detail)
-    return error_response(exc.status_code, code, message, getattr(request.state, "request_id", ""))
+    return error_response(
+        exc.status_code, code, message, getattr(request.state, "request_id", "")
+    )
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    return error_response(400, "bad_request", "请求参数不合法", getattr(request.state, "request_id", ""))
+    return error_response(
+        400, "bad_request", "请求参数不合法", getattr(request.state, "request_id", "")
+    )
 
 
 app.include_router(auth_routes.router)
 app.include_router(auth_routes.profile)
 app.include_router(product_routes.router)
 app.include_router(cart_routes.router)
+
+app.include_router(memory_routes.router)
 app.include_router(agent_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(operations.router)
@@ -144,7 +176,9 @@ app.mount("/app", StaticFiles(directory=str(STATIC_DIR), html=True), name="app-u
 
 OPS_DIR = ROOT / ".clients" / "frontend" / "dist"
 if (OPS_DIR / "index.html").exists():
-    app.mount("/ops", StaticFiles(directory=str(OPS_DIR), html=True), name="operations-ui")
+    app.mount(
+        "/ops", StaticFiles(directory=str(OPS_DIR), html=True), name="operations-ui"
+    )
 
 
 @app.get("/")

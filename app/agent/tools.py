@@ -56,7 +56,9 @@ ALIASES = {
 
 
 def families(query):
-    return [group for group in FAMILIES if any(token in query.lower() for token in group)]
+    return [
+        group for group in FAMILIES if any(token in query.lower() for token in group)
+    ]
 
 
 def text_of(p):
@@ -107,21 +109,30 @@ def search_products(
     rerank=True,
     product_ids=None,
     category_terms=None,
+    preferences=None,
 ):
     q = query.lower().strip()
-    words = [s.lower() for s in (keywords or []) if isinstance(s, str) and len(s.strip()) > 0]
+    words = [
+        s.lower() for s in (keywords or []) if isinstance(s, str) and len(s.strip()) > 0
+    ]
     # Keep the category after a negation, e.g. “不要含酒精的面霜”.
-    exclude_pattern = r"(?:不要含|不要|排除|不含|不买)([\w-]{1,20}?)(?=的|[，、,。！？\s]|$)"
+    exclude_pattern = (
+        r"(?:不要含|不要|排除|不含|不买)([\w-]{1,20}?)(?=的|[，、,。！？\s]|$)"
+    )
     excludes = list(negative or []) + re.findall(exclude_pattern, q)
     positive = re.sub(exclude_pattern, "", q)
     excludes.extend(alias for x in list(excludes) for alias in ALIASES.get(x, []))
     groups = families(positive)
     wanted = brands or facets(positive)
-    alternatives = [b.lower() for b in wanted] + [w for b in wanted for w in ALIASES.get(b, [])]
+    alternatives = [b.lower() for b in wanted] + [
+        w for b in wanted for w in ALIASES.get(b, [])
+    ]
     stmt = catalog.visible().where(Product.stock > 0)
     if budget is not None:
         stmt = stmt.where(Product.price <= budget)
-    categories = set(CATEGORIES.get(category_name, (category_name,))) if category_name else set()
+    categories = (
+        set(CATEGORIES.get(category_name, (category_name,))) if category_name else set()
+    )
     for word, name in [
         ("数码", "手机数码"),
         ("食品", "食品"),
@@ -136,18 +147,25 @@ def search_products(
         )
     if product_ids is not None:
         stmt = stmt.where(Product.id.in_(product_ids))
-    cat_names = {r.id: r.name for r in db.scalars(select(Category))} if category_terms else {}
+    cat_names = (
+        {r.id: r.name for r in db.scalars(select(Category))} if category_terms else {}
+    )
     candidates = db.scalars(stmt.order_by(Product.price, Product.id)).all()
     dense = vector.nearest("products", q) if q else {}
     pool = []
     tokens = retriever.tokenize(positive + " " + " ".join(words))
     for p in candidates:
         title = (
-            p.name + " " + p.brand + " " + str((p.attributes or {}).get("sub_category", ""))
+            p.name
+            + " "
+            + p.brand
+            + " "
+            + str((p.attributes or {}).get("sub_category", ""))
         ).lower()
         text = text_of(p)
         if category_terms and not any(
-            t.lower() in title or t == cat_names.get(p.category_id) for t in category_terms
+            t.lower() in title or t == cat_names.get(p.category_id)
+            for t in category_terms
         ):
             continue
         if any(excluded(text, x) for x in excludes if x):
@@ -174,7 +192,8 @@ def search_products(
         pool.append((p, relevance, text))
     sparse = retriever.bm25(tokens, [retriever.terms(t) for _, _, t in pool])
     scored = sorted(
-        [(p, base + bm * 0.12, t) for (p, base, t), bm in zip(pool, sparse)], key=lambda x: -x[1]
+        [(p, base + bm * 0.12, t) for (p, base, t), bm in zip(pool, sparse)],
+        key=lambda x: -x[1],
     )
     if rerank and q and scored:
         learned = vector.rerank(q, [t for _, _, t in scored[:30]])
@@ -182,15 +201,26 @@ def search_products(
             [(p, s + learned.get(i, 0) * 5, t) for i, (p, s, t) in enumerate(scored)],
             key=lambda x: -x[1],
         )
+    if preferences:
+        from ..long_memory import boost
+
+        scored = sorted(
+            [(p, s + boost(p, t, preferences), t) for p, s, t in scored],
+            key=lambda x: -x[1],
+        )
     if not groups and len(categories) > 1:
         leaders = {}
         for row in scored:
             leaders.setdefault(row[0].category_id, row)
-        scored = list(leaders.values()) + [r for r in scored if r != leaders[r[0].category_id]]
+        scored = list(leaders.values()) + [
+            r for r in scored if r != leaders[r[0].category_id]
+        ]
     items = []
     for p, s, _ in scored:
         item = catalog.card(db, p)
-        if item["stockStatus"] != "in_stock" or (budget is not None and item["price"] > budget):
+        if item["stockStatus"] != "in_stock" or (
+            budget is not None and item["price"] > budget
+        ):
             continue
         items.append({**item, "score": round(s, 4)})
         if len(items) >= max(1, min(int(limit), 50)):
@@ -201,7 +231,9 @@ def search_products(
             "items": items,
             "count": len(items),
             "relevance_status": "matched" if items else "no_match",
-            "relevance_reason": "通过筛选" if items else "没有同时满足品类、品牌、预算和库存的商品",
+            "relevance_reason": "通过筛选"
+            if items
+            else "没有同时满足品类、品牌、预算和库存的商品",
             "candidate_product_ids": [p.id for p, _, _ in scored[:50]],
             "dropped_product_ids": [p.id for p, _, _ in scored[len(items) : 50]],
             "candidate_count": len(candidates),
@@ -219,10 +251,14 @@ def get_product(db, *, product_id):
 
 
 def find_product_in_text(db, text):
-    matched = [p for p in db.scalars(catalog.visible()) if p.name.lower() in text.lower()]
+    matched = [
+        p for p in db.scalars(catalog.visible()) if p.name.lower() in text.lower()
+    ]
     if matched:
         best = max(matched, key=lambda p: len(p.name))
-        if sum(p.name == best.name for p in matched) == 1 and all(p.name in best.name for p in matched):
+        if sum(p.name == best.name for p in matched) == 1 and all(
+            p.name in best.name for p in matched
+        ):
             return best
     return None
 
@@ -233,7 +269,9 @@ def get_product_entity(db, product_id):
 
 def add_to_cart(db, *, account_id, product_id, quantity=1, sku_id=""):
     try:
-        return ToolResult(True, commerce.add(db, account_id, product_id, quantity, sku_id))
+        return ToolResult(
+            True, commerce.add(db, account_id, product_id, quantity, sku_id)
+        )
     except HTTPException as exc:
         return ToolResult(False, {"error": exc.detail["code"]})
 

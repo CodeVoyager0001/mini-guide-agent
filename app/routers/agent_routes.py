@@ -186,6 +186,8 @@ def summarize(sid: str, db: DB, a: User):
 @router.delete("/sessions/{sid}")
 def delete_session(sid: str, db: DB, a: User):
     s = owned(db, a.id, sid)
+    from ..long_memory import clear
+    clear(db,a.id,sid)
     s.deleted_at = now()
     db.commit()
     return {"ok": True}

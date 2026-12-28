@@ -138,6 +138,8 @@ def update(data: Profile, db: Session = Depends(get_db), account: Account = Depe
 def deactivate(db: Session = Depends(get_db), account: Account = Depends(current_account)):
     if account.role != "user":
         raise api_error(403, "forbidden", "仅用户可以注销")
+    from ..long_memory import clear
+    clear(db,account.id)
     account.status = "deleted"
     account.username = new_id("deleted")
     account.display_name = "已注销"

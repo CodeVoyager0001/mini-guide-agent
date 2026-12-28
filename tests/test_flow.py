@@ -409,3 +409,37 @@ def test_negated_product_claims():
     assert excluded("不含酒精的配方已停产，新品含酒精", "酒精")
     assert not excluded("缓解肌肤刺激与泛红", "刺激")
     assert excluded("对皮肤有刺激", "刺激")
+
+
+def test_persistent_preferences(shop):
+    def session():
+        return shop.call("/agent/sessions",{})["session_id"]
+    first=session()
+    assert "已记住" in shop.send(first,"请记住我穿42码，喜欢耐克，不喜欢红色，跑鞋预算500元")["content"]
+    prefs=shop.call("/memory")["items"]
+    assert {x["value"] for x in prefs}=={"42","500","耐克","红色"}
+    assert not shop.call("/memory",as_user="user")["items"]
+    shop.call("/memory/"+prefs[0]["id"],method="DELETE",as_user="user",status=404)
+    second=session()
+    shop.send(second,"推荐一双跑鞋")
+    assert any(x["hits"] for x in shop.call("/memory")["items"])
+    shop.send(second,"记住我穿43码")
+    assert "42" not in {x["value"] for x in shop.call("/memory")["items"]}
+    shop.send(second,"忘记我的鞋码")
+    assert "43" not in {x["value"] for x in shop.call("/memory")["items"]}
+    shop.call("/agent/sessions/"+first,method="DELETE")
+    assert shop.call("/memory")["items"]==[]
+
+
+def test_learning_controls(shop):
+    shop.call("/memory",{"enabled":True,"learn":True},method="PATCH")
+    sid=shop.call("/agent/sessions",{})["session_id"]
+    shop.send(sid,"我平时穿42码，推荐一双运动鞋")
+    assert shop.call("/memory")["items"][0]["value"]=="42"
+    shop.send(sid,"这次帮朋友买39码运动鞋")
+    assert shop.call("/memory")["items"][0]["value"]=="42"
+    mid=shop.call("/memory")["items"][0]["id"]
+    shop.call("/memory/"+mid,{"kind":"size","value":"44","category":"鞋"},method="PATCH")
+    assert shop.call("/memory")["items"][0]["value"]=="44"
+    shop.call("/memory",method="DELETE")
+    assert not shop.call("/memory")["learn"]

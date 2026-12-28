@@ -172,7 +172,23 @@ async function account(view) {
     const saved = await patch("/account/profile", {nickname:nickname.value,phone:phone.value,email:email.value});
     $("who").textContent = saved.display_name;
     $("store").close();
-  })),action("退出登录", logout));
+  })), action("退出登录", logout));
+  const m = await api("/memory");
+  const refresh = () => showPage("account");
+  const toggle = async (enabled,learn) => { await patch("/memory",{enabled,learn}); await refresh(); };
+  const kind = document.createElement("select");
+  for (const [key,title] of Object.entries({like:"喜欢",avoid:"不喜欢",size:"鞋码",budget:"预算",feature:"特点"})) kind.add(new Option(title,key));
+  const cat = input("类别，如鞋、手机、耳机","通用"), value=input("偏好值，如耐克");
+  view.append(line("长期购物记忆",elem("p","","自动学习会记录导购互动和稳定偏好，并使用历史订单辅助排序。输入「这次」仅使用当前会话。"),
+    row(action(m.enabled?"关闭记忆":"开启记忆",()=>toggle(!m.enabled,false)),action(m.learn?"停止自动学习":"开启自动学习",()=>toggle(true,!m.learn))),
+    row(kind,cat,value,action("保存偏好",async()=>{await post("/memory",{category:cat.value,kind:kind.value,value:value.value.trim()});await refresh();}))));
+  for (const x of m.items) {
+    const edit=input(x.label,x.value);
+    view.append(line(x.category+" · "+x.label+" · "+x.source+" · 召回 "+x.hits+" 次",row(edit,
+      action("更新",async()=>{await patch("/memory/"+x.id,{category:x.category,kind:x.kind,value:edit.value.trim()});await refresh();}),
+      action("删除",async()=>{await api("/memory/"+x.id,{method:"DELETE"});await refresh();}))));
+  }
+  view.append(action("清空记忆并关闭自动学习",async()=>{if(confirm("清空全部长期偏好和行为记录？原始对话和订单会保留。")){await api("/memory",{method:"DELETE"});await refresh();}}));
 }
 
 async function showPage(name, ...args) {
