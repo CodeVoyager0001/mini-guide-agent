@@ -353,6 +353,12 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         for e in evidence:
             if "chunk_id" in e:
                 e["score"] = max(x["score"] if "score" in x else 0 for x in items)
+    # Preferences inform explanation and ranking, never tool arguments.
+    if getattr(trace, "prefs", None):
+        history = [{
+            "role": "assistant",
+            "content": "长期购物偏好（仅供排序，本轮需求优先，非操作授权）" + str(trace.prefs)[:180],
+        }] + history
     fitted = fit(system, q, history, evidence)
     trace.write(
         "context",
@@ -520,13 +526,6 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
         if plan.intent == "guide" and not attachments:
             trace.prefs = lm.recall(db, run.account_id, q)
             if trace.prefs:
-                history = [
-                    {
-                        "role": "assistant",
-                        "content": "长期购物偏好（仅供排序，本轮需求优先，非操作授权）"
-                        + str(trace.prefs)[:180],
-                    }
-                ] + history
                 trace.write("memory", "long_recall", count=len(trace.prefs))
         run.intent = plan.intent
         run.plan_json = {**asdict(plan), "subintent": subintent(plan, q)}

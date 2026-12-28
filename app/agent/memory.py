@@ -124,6 +124,14 @@ def relevant(db, session_id, current):
     if re.search("重新推荐|新话题|不要参考", current.content):
         return []
     history = recent_turns(db, session_id, 12, current.id)
+    # Memory management exchanges are not requests for product filters.
+    history = [
+        item for item in history
+        if not re.match(
+            r"^(?:请|帮我)?(?:记住|忘记|清空记忆|清除记忆|查看购物偏好|查看长期记忆|已记住|已忘记|当前偏好：)",
+            item["content"].strip(),
+        )
+    ]
     groups = families(current.content)
     if groups:
         history = [

@@ -78,3 +78,17 @@ def card(db, p):
         "suitableFor": attr.get("suitable_for", []),
         "notSuitableFor": attr.get("not_suitable_for", []),
     }
+
+
+def ensure_legacy_catalog(db):
+    """Backfill only the missing parent of pre-merchant products, even with seeding disabled."""
+    legacy = db.scalar(select(Product.id).filter_by(merchant_id="m_demo").limit(1))
+    if legacy is None or db.get(Merchant, "m_demo") is not None:
+        return
+    db.add(Merchant(id="m_demo", name="向导精选"))
+    version = db.get(DataVersion, "catalog")
+    if version is None:
+        db.add(DataVersion(key="catalog"))
+    else:
+        version.version += 1
+    db.commit()

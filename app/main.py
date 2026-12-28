@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import configcenter, prompts, redis_state
+from . import catalog, configcenter, prompts, redis_state
 from .config import settings
 from .db import Base, SessionLocal, engine, ensure_schema
 from .routers import (
@@ -62,8 +62,9 @@ async def lifespan(app: FastAPI):
     ensure_schema()
     configcenter.load()
     prompts.load()
-    if settings.seed_on_start:
-        with SessionLocal() as db:
+    with SessionLocal() as db:
+        catalog.ensure_legacy_catalog(db)
+        if settings.seed_on_start:
             seed(db)
     import threading
 
