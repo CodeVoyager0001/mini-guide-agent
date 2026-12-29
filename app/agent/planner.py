@@ -283,11 +283,18 @@ def decide_rules(content: str) -> Plan:
 
 
 def decide_llm(content: str, history: list[dict] | None = None) -> Plan:
-    user_prompt = (
-        f"对话历史（最近在前，JSON）：{json.dumps(history or [], ensure_ascii=False)}\n"
-        f"当前用户消息：{content}"
-    )
-    data = llm.chat_json(prompts.get("planner_system"), user_prompt)
+    from .. import configcenter, token_budget
+    from ..config import settings
+    system=prompts.get("planner_system")
+    model=configcenter.get("ai.planner_model",settings.ai_small_model)
+    past=list(history or [])
+    while True:
+        user_prompt=f"对话历史（从旧到新，JSON）：{json.dumps(past,ensure_ascii=False)}\n当前用户消息：{content}"
+        if token_budget.count(model,token_budget.messages(system,user_prompt))+token_budget.RESERVE<=configcenter.get_int("context.max_tokens",8000):
+            break
+        if not past:raise ValueError("context_limit")
+        past.pop(0)
+    data = llm.chat_json(system,user_prompt)
     intent = str(data.get("intent", "")).strip()
     if intent not in ALLOWED_INTENTS:
         raise ValueError(f"非法 intent: {intent}")

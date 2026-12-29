@@ -452,3 +452,59 @@ def test_catalog_images_have_separate_quota(shop, monkeypatch):
     shop.client.get(BASE + "/products")
     assert calls[0][0] != calls[1][0]
     assert calls[0][1] == 600
+
+
+def test_context_state_survives_history_window(shop):
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    shop.send(sid,"推荐300元以内的运动鞋")
+    for _ in range(7):
+        shop.send(sid,"你是谁")
+    reply = shop.send(sid,"再推荐一双鞋")
+    cards = reply["blocks"][0]["items"]
+    assert cards and all(item["price"]<=300 for item in cards)
+    other = shop.call("/agent/sessions", {})["session_id"]
+    assert any(item["price"]>300 for item in shop.send(other,"推荐一双鞋")["blocks"][0]["items"])
+    reset = shop.send(sid,"预算不限，推荐一双鞋")
+    assert any(item["price"]>300 for item in reset["blocks"][0]["items"])
+
+
+def test_distinct_context_outcomes(shop,monkeypatch):
+    from app.agent import tools
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    def check_reason(reply,reason):
+        trace=shop.call("/admin/agent/runs/"+reply["run_id"]+"/trace",as_user="admin")["items"]
+        assert any(row["stage"]=="context" and row["payload"]["reason"]==reason for row in trace)
+    empty=shop.send(sid,"推荐1元以内的鞋")
+    check_reason(empty,"no_match")
+    configcenter.set_value("context.max_tokens",901)
+    small=shop.send(sid,"预算不限，推荐跑鞋")
+    assert small["blocks"][0]["items"] and "超出上下文" in small["content"]
+    check_reason(small,"mandatory_overflow")
+    configcenter.set_value("context.max_tokens",8000)
+    monkeypatch.setattr(tools,"search_products",lambda **kw:tools.ToolResult(False,{"error":{"code":"offline"}}))
+    failed=shop.send(sid,"推荐跑鞋")
+    check_reason(failed,"tool_error")
+    assert "不可用" in failed["content"] and "没有找到" not in failed["content"]
+
+
+def test_evidence_exhaustion_keeps_cards(shop, monkeypatch):
+    from app import token_budget
+    from app.agent import runtime
+    original=runtime.fit
+    def fit(system,q,history,evidence,trace,schemas=None):
+        if not evidence:
+            return original(system,q,history,evidence,trace,schemas)
+        minimal=original(system,q,[],[],trace)
+        return token_budget.fit_context(system=system,question=q,history=history,
+            evidence=evidence,task=trace.task,output_reserve=900,
+            max_tokens=minimal.estimated_tokens+900)
+    monkeypatch.setattr(runtime,"fit",fit)
+    sid=shop.call("/agent/sessions",{})["session_id"]
+    response=shop.send(sid,"推荐通勤鞋")
+    assert "已查到资料" in response["content"]
+    first=response["blocks"][0]["items"][0]
+    trace=shop.call("/admin/agent/runs/"+response["run_id"]+"/trace",as_user="admin")["items"]
+    assert any(r["payload"].get("reason")=="evidence_exhausted" for r in trace)
+    assert any(r["payload"].get("archive") for r in trace)
+    shop.send(sid,"把第一件加入购物车")
+    assert shop.call("/cart")["items"][0]["product_id"]==first["product_id"]

@@ -8,10 +8,11 @@
 
 import json
 import os
+import logging
 import urllib.error
 import urllib.request
 
-from .. import configcenter
+from .. import configcenter, token_budget
 from ..config import settings
 
 
@@ -29,7 +30,24 @@ def enabled() -> bool:
     return bool(endpoint()[1])
 
 
+def prepare(payload):
+    cap = configcenter.get_int("context.max_tokens", 8000)
+    cost = token_budget.count(payload["model"], payload["messages"], payload.get("tools"))
+    if cost + token_budget.RESERVE > cap:
+        raise ValueError("context_limit")
+    payload["max_tokens"] = token_budget.RESERVE
+
+
+def record_usage(payload, data):
+    stats = token_budget.calibrate(
+        payload["model"], payload["messages"], payload.get("tools"), data.get("usage")
+    )
+    if stats:
+        logging.getLogger(__name__).info("token_usage %s", json.dumps(stats))
+
+
 def _post_chat(payload: dict) -> dict:
+    prepare(payload)
     url, key = endpoint()
     request = urllib.request.Request(
         f"{url}/chat/completions",
@@ -39,7 +57,9 @@ def _post_chat(payload: dict) -> dict:
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {key}")
     with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
-        return json.loads(response.read().decode("utf-8"))
+        data = json.loads(response.read().decode("utf-8"))
+        record_usage(payload, data)
+        return data
 
 
 def _loads_json(content: str) -> dict:
@@ -55,7 +75,10 @@ def chat_json(system: str, user: str, model: str | None = None) -> dict:
     """要求模型输出 JSON 对象（意图路由用）。部分网关不支持 response_format，失败后重试。"""
     base_payload = {
         "model": model or configcenter.get("ai.planner_model", settings.ai_small_model),
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
         "temperature": 0,
     }
     try:
@@ -67,7 +90,10 @@ def chat_json(system: str, user: str, model: str | None = None) -> dict:
 
 
 def chat_tools(
-    messages: list[dict], tools_schema: list[dict], model: str | None = None, temperature: float = 0.0
+    messages: list[dict],
+    tools_schema: list[dict],
+    model: str | None = None,
+    temperature: float = 0.0,
 ) -> dict:
     """原生 Function Calling：返回 assistant message（可能含 tool_calls）。"""
     payload = {
@@ -81,7 +107,7 @@ def chat_tools(
     return data["choices"][0]["message"]
 
 
-def _iter_stream(response):
+def _iter_stream(response, payload=None):
     for raw_line in response:
         line = raw_line.decode("utf-8").strip()
         if not line.startswith("data:"):
@@ -90,20 +116,28 @@ def _iter_stream(response):
         if chunk == "[DONE]":
             break
         try:
-            delta = json.loads(chunk)["choices"][0]["delta"].get("content")
+            event = json.loads(chunk)
+            if payload and event.get("usage"):
+                record_usage(payload, event)
+            delta = event["choices"][0]["delta"].get("content")
         except (KeyError, IndexError, json.JSONDecodeError):
             continue
         if delta:
             yield delta
 
 
-def stream_messages(messages: list[dict], model: str | None = None, temperature: float = 0.4):
+def stream_messages(
+    messages: list[dict], model: str | None = None, temperature: float = 0.4
+):
     payload = {
         "model": model or configcenter.get("ai.chat_model", settings.ai_large_model),
         "messages": messages,
         "temperature": temperature,
         "stream": True,
     }
+    prepare(payload)
+    if os.getenv("LLM_STREAM_USAGE", "1") == "1":
+        payload["stream_options"] = {"include_usage": True}
     url, key = endpoint()
     request = urllib.request.Request(
         f"{url}/chat/completions",
@@ -112,8 +146,17 @@ def stream_messages(messages: list[dict], model: str | None = None, temperature:
     )
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
-        yield from _iter_stream(response)
+    try:
+        response = urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 422) or "stream_options" not in payload:
+            raise
+        exc.close()
+        payload.pop("stream_options")
+        request.data = json.dumps(payload, ensure_ascii=True).encode()
+        response = urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds)
+    with response:
+        yield from _iter_stream(response, payload)
 
 
 def chat_stream(system: str, user: str, model: str | None = None):

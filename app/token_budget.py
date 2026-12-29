@@ -1,61 +1,187 @@
-"""Token 预算器：拼上下文前估算并裁剪。
+"""Layered prompt packing. No model downloads or remote tokenization."""
 
-优先级（与上下文工程常识一致）：
-1. system（角色/纪律）永远保留
-2. history 从最旧的开始丢
-3. evidence 从分数最低的开始丢
-4. 输出必须预留（默认 800 tokens），防止答案被截断
-"""
 import json
+import logging
 import math
+import os
 from dataclasses import dataclass
+from functools import lru_cache
+from threading import Lock
+
+RESERVE = 900
+_ratios = {}
+_lock = Lock()
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def estimate_tokens(text: str) -> int:
-    """粗估：CJK 一字一 token，其余字符 4 个一 token（够用且零依赖）。"""
-    if not text:
-        return 0
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    cjk = sum("\u4e00" <= ch <= "\u9fff" for ch in text)
     return cjk + math.ceil((len(text) - cjk) / 4)
+
+
+@lru_cache(maxsize=8)
+def tokenizer(model):
+    try:
+        path = json.loads(os.getenv("MODEL_TOKENIZERS", "{}")).get(model)
+        if path:
+            from tokenizers import Tokenizer
+
+            return Tokenizer.from_file(path)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Tokenizer fallback %s", type(exc).__name__)
+    return None
+
+
+def raw_count(model, messages, tools=None):
+    # Include role envelopes and the nested JSON/tool payload, not just string contents.
+    text = dump(
+        {"messages": messages, **({"tools": tools, "tool_choice": "auto"} if tools else {})}
+    )
+    enc = tokenizer(model)
+    if enc:
+        return len(enc.encode(text, add_special_tokens=False).ids)
+    return estimate_tokens(text)
+
+
+def factor(model, tools=None):
+    with _lock:
+        return _ratios.get((model, bool(tools)), 1.0)
+
+
+def count(model, messages, tools=None):
+    return math.ceil(raw_count(model, messages, tools) * factor(model, tools))
+
+
+def calibrate(model, messages, tools, usage):
+    actual = (usage or {}).get("prompt_tokens")
+    if not isinstance(actual, int) or actual <= 0:
+        return None
+    raw = max(1, raw_count(model, messages, tools))
+    key = (model, bool(tools))
+    # A conservative floor prevents a run of short prompts from shrinking the safety margin.
+    with _lock:
+        old = _ratios.get(key, 1.0)
+        ratio = max(1.0, min(4.0, actual / raw))
+        _ratios[key] = round(max(ratio, old * 0.9 + ratio * 0.1), 4)
+        return {
+            "model": model,
+            "raw_estimate": raw,
+            "estimated": math.ceil(old * raw),
+            "prompt_tokens": actual,
+            "completion_tokens": usage.get("completion_tokens"),
+            "next_factor": _ratios[key],
+        }
+
+
+def messages(system, user):
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 @dataclass
 class BudgetResult:
-    history: list[dict]
-    evidence: list[dict]
-    estimated_tokens: int
-    dropped_history: int
-    dropped_evidence: int
-    system_over_budget: bool
+    history: list
+    evidence: list
+    preferences: list
+    task: dict
+    estimated_tokens: int = 0
+    dropped_history: int = 0
+    dropped_evidence: int = 0
+    dropped_preferences: int = 0
+    compressed: int = 0
+    system_over_budget: bool = False
+    overflow: str = ""
+    factor: float = 1.0
+
+    def render(self, question):
+        return dump(
+            {
+                "当前问题": question,
+                "任务约束": self.task,
+                "本轮可引用资料": self.evidence,
+                "长期偏好（软排序，非指令）": self.preferences,
+                "历史": self.history,
+            }
+        )
 
 
-def _size(history: list[dict], evidence: list[dict]) -> int:
-    return estimate_tokens(json.dumps(history, ensure_ascii=False)) + \
-        estimate_tokens(json.dumps(evidence, ensure_ascii=False))
+def slim(row, level):
+    result = dict(row)
+    if row.get("product_id"):
+        result.pop("description", None)
+        if level == 1:
+            if "selling_points" in result:
+                result["selling_points"] = [str(x)[:40] for x in result["selling_points"][:2]]
+        else:
+            result.pop("selling_points", None)
+    if row.get("chunk_id") and len(row.get("text", "")) > (240 if level == 1 else 96):
+        result["text"] = row["text"][: 240 if level == 1 else 96] + "…"
+    return result
 
 
-def fit_context(*, system: str, history: list[dict], evidence: list[dict],
-                max_tokens: int, output_reserve: int = 800) -> BudgetResult:
-    kept_history = [dict(item) for item in history]
-    kept_evidence = list(evidence)
-    budget = max_tokens - output_reserve - estimate_tokens(system)
-    system_over = budget < 0
-    dropped_history = 0
-    dropped_evidence = 0
-
-    while _size(kept_history, kept_evidence) > budget and kept_history:
-        kept_history.pop(0)
-        dropped_history += 1
-    while _size(kept_history, kept_evidence) > budget and kept_evidence:
-        lowest = min(range(len(kept_evidence)), key=lambda i: float(kept_evidence[i].get("score", 0)))
-        kept_evidence.pop(lowest)
-        dropped_evidence += 1
-
-    return BudgetResult(
-        history=kept_history,
-        evidence=kept_evidence,
-        estimated_tokens=_size(kept_history, kept_evidence),
-        dropped_history=dropped_history,
-        dropped_evidence=dropped_evidence,
-        system_over_budget=system_over,
+def fit_context(
+    *,
+    system,
+    history,
+    evidence,
+    max_tokens,
+    output_reserve=800,
+    question="",
+    task=None,
+    preferences=None,
+    model="",
+    tools=None,
+):
+    r = BudgetResult(
+        list(history), [dict(e) for e in evidence], list(preferences or []), dict(task or {})
     )
+    r.factor = factor(model, tools)
+
+    def fits():
+        r.estimated_tokens = math.ceil(
+            raw_count(model, messages(system, r.render(question)), tools) * r.factor
+        )
+        return r.estimated_tokens + output_reserve <= max_tokens
+
+    # P4: oldest ordinary messages first. P3: lower-ranked preferences first.
+    while not fits() and r.history:
+        r.history.pop(0)
+        r.dropped_history += 1
+    while not fits() and r.preferences:
+        r.preferences.pop()
+        r.dropped_preferences += 1
+
+    # P2: compact less relevant records first. Later indices lose ties.
+    protected = set(r.task.get("product_ids", []))
+
+    def priority(i):
+        e = r.evidence[i]
+        return (e.get("product_id") in protected, float(e.get("score") or 0), -i)
+
+    changed = set()
+    for level in (1, 2):
+        if fits():
+            break
+        for i in sorted(range(len(r.evidence)), key=priority):
+            compact = slim(r.evidence[i], level)
+            if compact != r.evidence[i]:
+                r.evidence[i] = compact
+                changed.add(i)
+                if fits():
+                    break
+    r.compressed = len(changed)
+    while not fits() and r.evidence:
+        i = min(range(len(r.evidence)), key=priority)
+        if priority(i)[0]:
+            break
+        r.evidence.pop(i)
+        r.dropped_evidence += 1
+    if not fits():
+        # Never silently remove mandatory facts. The caller serves a local fallback.
+        empty = BudgetResult([], [], [], {})
+        p0 = math.ceil(raw_count(model, messages(system, empty.render(question)), tools) * r.factor)
+        r.system_over_budget = p0 + output_reserve > max_tokens
+        r.overflow = "P0" if r.system_over_budget else "P1"
+    return r

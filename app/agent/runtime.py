@@ -19,9 +19,9 @@ from ..models import (
     StoredFile,
 )
 from ..rag import retriever
-from . import actions, llm, memory, tool_gateway, tool_schemas, tools
+from . import actions, llm, memory, task_state, tool_gateway, tool_schemas, tools
 from .guard import AnswerGuard
-from .planner import decide, extract_budget, extract_keywords, pick_category, subintent
+from .planner import decide, extract_keywords, pick_category, subintent
 
 request_cancel = redis_state.request_cancel
 
@@ -39,6 +39,9 @@ class TraceWriter:
     def __init__(self, db, run):
         self.db, self.run, self.seq = db, run, 0
         self.start = time.monotonic()
+        self.task = {}
+        self.resume_task = {}
+        self.failures = set()
 
     def write(self, stage, event_type, **payload):
         self.seq += 1
@@ -74,9 +77,7 @@ def read(db, trace, intent, name, **params):
         # 超时后工作线程可能还在运行。每个只读尝试使用独立会话。
         with Session(bind=bind) as local:
             if name == "search_knowledge":
-                return tools.ToolResult(
-                    True, {"items": retriever.search(local, **params)}
-                )
+                return tools.ToolResult(True, {"items": retriever.search(local, **params)})
             return getattr(tools, name)(db=local, **params)
 
     start = time.monotonic()
@@ -91,48 +92,49 @@ def read(db, trace, intent, name, **params):
         trace=trace,
         intent=intent,
         name=name,
-        cache_params={**params, "_owner": trace.run.account_id}
-        if personalized
-        else params,
+        cache_params={**params, "_owner": trace.run.account_id} if personalized else params,
         runner=runner,
     )
+    if result.ok:
+        trace.failures.discard(name)
+    else:
+        trace.failures.add(name)
+    records = result.data.get("items", [])
+    if name == "get_product" and result.data.get("product"):
+        records = [result.data["product"]]
     trace.write(
         "tool",
         "tool_observation",
+        archive=[compact(x) for x in records],
         tool=name,
         ok=result.ok,
         duration_ms=int((time.monotonic() - start) * 1000),
-        count=len(result.data.get("items", [])),
-        ids=[
-            i.get("product_id") or i.get("chunk_id")
-            for i in result.data.get("items", [])
-        ],
+        count=len(records),
+        ids=[i.get("product_id") or i.get("chunk_id") for i in records],
         relevance=result.data.get("relevance_status"),
     )
     check(trace.run)
     return result.data
 
 
-def fit(system, question, history, evidence):
-    cap = configcenter.get_int("context.max_tokens", 8000)
+def fit(system, question, history, evidence, trace, schemas=None):
+    model = configcenter.get("ai.planner_model" if schemas else "ai.chat_model")
     return token_budget.fit_context(
-        system=system + "\n" + question,
+        system=system,
+        question=question,
         history=history,
         evidence=evidence,
-        max_tokens=cap,
-        output_reserve=900,
+        task=trace.task,
+        preferences=[] if schemas else getattr(trace, "prefs", []),
+        max_tokens=configcenter.get_int("context.max_tokens", 8000),
+        output_reserve=token_budget.RESERVE,
+        model=model,
+        tools=schemas,
     )
 
 
 def prompt_text(question, fitted):
-    return json.dumps(
-        {
-            "历史": fitted.history,
-            "当前问题": question,
-            "本轮可引用资料": fitted.evidence,
-        },
-        ensure_ascii=False,
-    )
+    return fitted.render(question)
 
 
 def compact(row):
@@ -178,9 +180,17 @@ def guide(db, trace, plan, q, history, category):
     reference = bool(
         re.search(r"刚才|上轮|之前|换成|第二|第一|它|这款|那款|便宜一点|再便宜", q)
     )
-    if reference and not re.search("重新推荐|新话题|不要参考", q):
+    if reference and not re.search(task_state.RESET + "|" + task_state.TEMP, q):
         last, rid = memory.reference(db, trace.run.session_id, q)
         if last:
+            ordinal = memory.match_ordinal(q)
+            if (
+                ordinal is not None
+                and 0 <= ordinal < len(last)
+                and len(re.findall("第", q)) == 1
+                and plan.guide_type != "compare"
+            ):
+                last = [last[ordinal]]
             trace.write(
                 "memory",
                 "applied",
@@ -188,9 +198,11 @@ def guide(db, trace, plan, q, history, category):
                 referenced_product_ids=[x["product_id"] for x in last],
             )
     base_query = q
-    if last and not tools.families(q):
+    if not tools.families(q) and trace.task.get("family"):
+        base_query = q + " " + trace.task["family"]
+    if last and not tools.families(q) and base_query == q:
         base_query = q + " " + last[0].get("category_name", "")
-    budget = extract_budget(q) or plan.budget
+    budget = plan.budget
     if last and re.search("便宜", q):
         budget = min(budget or float("inf"), last[0]["price"] - 0.01)
     opts = dict(
@@ -198,6 +210,7 @@ def guide(db, trace, plan, q, history, category):
         category_name=pick_category(q) or plan.category_name,
         keywords=list(dict.fromkeys(plan.keywords + extract_keywords(q))),
         budget=budget,
+        negative=trace.task.get("negative", []),
         limit=1
         if re.search("只推荐一|只要一", q)
         else configcenter.get_int("catalog.search_limit", 5),
@@ -206,6 +219,14 @@ def guide(db, trace, plan, q, history, category):
     if last and not re.search("换|便宜", q):
         opts["product_ids"] = [p["product_id"] for p in last]
         opts["category_name"] = None
+        trace.task["product_ids"] = opts["product_ids"]
+    if budget is not None:
+        trace.task["budget"] = budget
+    trace.run.plan_json = {
+        **trace.run.plan_json,
+        "task": trace.resume_task if re.search(task_state.TEMP, q) else trace.task,
+    }
+
     items = []
     docs = []
 
@@ -213,8 +234,13 @@ def guide(db, trace, plan, q, history, category):
         nonlocal items, docs
         if name == "search_products":
             params = dict(opts)
-            if isinstance(args.get("budget"), (int, float)) and args["budget"] > 0:
-                params["budget"] = min(budget or args["budget"], args["budget"])
+            if (
+                budget is None
+                and not trace.task.get("unlimited")
+                and isinstance(args.get("budget"), (int, float))
+                and args["budget"] > 0
+            ):
+                params["budget"] = args["budget"]
             for field in ("negative", "keywords"):
                 value = args.get(field)
                 if isinstance(value, list) and all(isinstance(w, str) for w in value):
@@ -259,7 +285,7 @@ def guide(db, trace, plan, q, history, category):
         schemas = tool_schemas.schemas_for_intent(kind)
         remaining = min(6, max(1, configcenter.get_int("agent.max_steps", 2)))
         instructions = system + f"\n最多调用 {remaining} 次工具，先搜索再确认资料。"
-        fitted = fit(instructions, q, history, list(map(compact, last)))
+        fitted = fit(instructions, q, history, list(map(compact, last)), trace, schemas)
         messages = [
             {"role": "system", "content": instructions},
             {"role": "user", "content": prompt_text(q, fitted)},
@@ -267,9 +293,10 @@ def guide(db, trace, plan, q, history, category):
         trace.write("fc", "request", tools=[s["function"]["name"] for s in schemas])
         while remaining > 0:
             check(trace.run)
-            if token_budget.estimate_tokens(
-                json.dumps(messages, ensure_ascii=False)
-            ) + 900 > configcenter.get_int("context.max_tokens", 8000):
+            if fitted.overflow or token_budget.count(
+                configcenter.get("ai.planner_model"), messages, schemas
+            ) + token_budget.RESERVE > configcenter.get_int("context.max_tokens", 8000):
+                trace.write("fc", "context_limit", overflow=fitted.overflow or "tools")
                 break
             try:
                 response = llm.chat_tools(messages, schemas)
@@ -277,9 +304,7 @@ def guide(db, trace, plan, q, history, category):
                 if not calls or not isinstance(calls, list):
                     break
                 calls = calls[:remaining]
-                messages.append(
-                    {"role": "assistant", "tool_calls": calls, "content": ""}
-                )
+                messages.append({"role": "assistant", "tool_calls": calls, "content": ""})
                 for call in calls:
                     remaining -= 1
                     function = call["function"]
@@ -291,11 +316,20 @@ def guide(db, trace, plan, q, history, category):
                         args = {}
                     trace.write("fc", "tool_call", name=name, args=args)
                     data = execute(name, args)
+                    # Keep the protocol valid; never slice a serialized JSON value.
+                    if isinstance(data, dict) and len(token_budget.dump(data)) > 3500:
+                        data = token_budget.slim(data, 2)
+                    if isinstance(data, list) and data:
+                        data = [token_budget.slim(x, 1) for x in data]
+                        while data and len(token_budget.dump(data)) > 3500:
+                            data.pop()
+                        if not data:
+                            data = {"status": "tool_payload_omitted"}
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call["id"],
-                            "content": json.dumps(data, ensure_ascii=False)[:3500],
+                            "content": token_budget.dump(data),
                         }
                     )
             except Canceled:
@@ -322,17 +356,14 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         system, items, docs = guide(db, trace, plan, q, history, subintent(plan, q))
     elif plan.intent == "image_search":
         ref = attachments[0] if attachments else {}
-        record = db.get(
-            StoredFile, ref.get("file_id") or ref.get("attachment_id") or ""
-        )
+        record = db.get(StoredFile, ref.get("file_id") or ref.get("attachment_id") or "")
         if not record or record.account_id != run.account_id:
             return "请先上传自己的商品图片，或补充文字描述。", [], [], None
         items = read(
             db, trace, "image_search", "search_by_image", file_path=record.path, top_k=3
         ).get("items", [])
         system = (
-            prompts.get("guide_system")
-            + "\n仅描述图片检索出的相似候选，不确认真实型号。"
+            prompts.get("guide_system") + "\n仅描述图片检索出的相似候选，不确认真实型号。"
         )
     elif plan.intent == "knowledge_qa":
         docs = read(
@@ -353,22 +384,72 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         for e in evidence:
             if "chunk_id" in e:
                 e["score"] = max(x["score"] if "score" in x else 0 for x in items)
-    # Preferences inform explanation and ranking, never tool arguments.
-    if getattr(trace, "prefs", None):
-        history = [{
-            "role": "assistant",
-            "content": "长期购物偏好（仅供排序，本轮需求优先，非操作授权）" + str(trace.prefs)[:180],
-        }] + history
-    fitted = fit(system, q, history, evidence)
+    fitted = fit(system, q, history, evidence, trace)
+    ids = {x.get("product_id") or x.get("chunk_id") for x in fitted.evidence}
+    missing_products = bool(items) and not any(x["product_id"] in ids for x in items)
+    missing_facts = bool(docs) and not any(x["chunk_id"] in ids for x in docs)
+    primary = {
+        "guide": "search_products",
+        "image_search": "search_by_image",
+        "knowledge_qa": "search_knowledge",
+    }.get(plan.intent)
+    reason = (
+        "tool_error"
+        if primary in trace.failures or ("search_knowledge" in trace.failures and not items)
+        else "mandatory_overflow"
+        if fitted.overflow
+        else "evidence_exhausted"
+        if missing_products or missing_facts
+        else "no_match"
+        if not evidence
+        else "ok"
+    )
     trace.write(
         "context",
         "trim",
+        reason=reason,
+        overflow=fitted.overflow,
         dropped_history=fitted.dropped_history,
         dropped_evidence=fitted.dropped_evidence,
+        dropped_preferences=fitted.dropped_preferences,
+        compressed=fitted.compressed,
         estimated_tokens=fitted.estimated_tokens,
         system_over_budget=fitted.system_over_budget,
+        calibration=fitted.factor,
+        retained_ids=sorted(ids),
+        failures=sorted(trace.failures),
     )
-    ids = {x.get("product_id") or x.get("chunk_id") for x in fitted.evidence}
+    if reason == "tool_error":
+        return "查询服务暂时不可用，请稍后重试。", [], [], None
+    if reason in ("mandatory_overflow", "evidence_exhausted"):
+        # UI evidence and ordinal references must survive model-context pressure.
+        blocks = []
+        if items:
+            blocks.append(
+                {
+                    "type": "product_cards",
+                    "items": items,
+                    "product_ids": [x["product_id"] for x in items],
+                }
+            )
+        if docs:
+            blocks.append(
+                {
+                    "type": "citations",
+                    "items": docs,
+                    "chunk_ids": [x["chunk_id"] for x in docs],
+                }
+            )
+        text = (
+            "请求或必要约束超出上下文预算，请缩短问题。"
+            if fitted.overflow
+            else "已查到资料，但上下文预算不足以生成可靠回答，请缩小查询范围。"
+        )
+        if items:
+            text += "\n" + "\n".join(f"{x['name']} ¥{x['price']:.2f}" for x in items)
+        elif docs:
+            text += "\n" + "\n".join(x["title"] for x in docs)
+        return text, blocks, suggestions(items) if items else [], None
     items = [x for x in items if x["product_id"] in ids]
     docs = [x for x in docs if x["chunk_id"] in ids]
     blocks = []
@@ -436,13 +517,19 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
             else "可以换个关键词或调整预算后再找。"
         )
         follow = suggestions([])
-    if len(items) == 1 and re.search(r"有哪些.{0,6}(?:尺码|规格|鞋码|配色)|(?:尺码|规格|鞋码|配色).{0,4}(?:有哪些|有哪几|可选|在售)", q):
+    if len(items) == 1 and re.search(
+        r"有哪些.{0,6}(?:尺码|规格|鞋码|配色)|(?:尺码|规格|鞋码|配色).{0,4}(?:有哪些|有哪几|可选|在售)",
+        q,
+    ):
         from ..catalog import live_options
 
         options = live_options(db, items[0]["product_id"])
         if options:
             trace.write("catalog", "live_options", groups=len(options))
-            text = f"《{items[0]['name']}》当前有货的规格（以结算时库存为准）\n" + "\n".join(options)
+            text = (
+                f"《{items[0]['name']}》当前有货的规格（以结算时库存为准）\n"
+                + "\n".join(options)
+            )
             return text, blocks, follow, None
     if docs:
         text += "\n" + "\n".join(f"{d['text']}（来源《{d['title']}》）" for d in docs)
@@ -459,9 +546,9 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
     generation = None
     if llm.enabled() and (items or docs) and not fitted.system_over_budget:
         prompt = prompt_text(q, fitted)
-        if token_budget.estimate_tokens(system + prompt) + 800 <= configcenter.get_int(
-            "context.max_tokens", 8000
-        ):
+        if token_budget.count(
+            configcenter.get("ai.chat_model"), token_budget.messages(system, prompt)
+        ) + token_budget.RESERVE <= configcenter.get_int("context.max_tokens", 8000):
             allowed = {x["name"] for x in items}
             guard = AnswerGuard(
                 {
@@ -508,13 +595,12 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
             if attachments or blocked
             else memory.relevant(db, run.session_id, user_message)
         )
-        trace.write(
-            "memory", "retrieve", turns=len(history), attachments=len(attachments)
-        )
+        trace.write("memory", "retrieve", turns=len(history), attachments=len(attachments))
         start = time.monotonic()
         from .. import long_memory as lm
-        if re.search("无痕|不记忆|不要参考",q):
-            history=[]
+
+        if re.search("无痕|不记忆|不要参考", q):
+            history = []
 
         reply = (
             None
@@ -530,7 +616,15 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
             else:
                 trace.write("memory", "command")
         else:
-            plan = decide(q, history, attachments)
+            prior = task_state.previous(db, run) if not attachments else {}
+            reset = task_state.boundary(q, prior) or bool(re.search(task_state.NO_LIMIT, q))
+            plan = decide(q, [] if reset else history, attachments)
+            if plan.intent == "guide":
+                trace.resume_task = prior
+                trace.task = task_state.resolve(q, prior, plan)
+                if reset:
+                    history = []
+
         if plan.intent == "guide" and not attachments:
             trace.prefs = lm.recall(db, run.account_id, q)
             if trace.prefs:
