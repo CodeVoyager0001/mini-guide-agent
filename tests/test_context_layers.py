@@ -95,3 +95,139 @@ def test_outbound_guard(monkeypatch):
     assert payload["max_tokens"] == tb.RESERVE
     with pytest.raises(ValueError, match="context_limit"):
         llm.prepare({**payload, "tools": [{"description": "大" * 1000}]})
+
+
+def test_negative_ops_and_grounding():
+    state = {"negative": ["白色", "黑色"]}
+
+    def excluded(q, extraction=None):
+        return task_state.resolve(
+            q, state, Plan("guide", extraction=extraction or {})
+        ).get("negative", [])
+
+    assert task_state.operations("白色还是不行", state) == [("KEEP", "白色")]
+    assert excluded("白色还是不行") == excluded("白色怎么样") == state["negative"]
+    assert excluded("不能接受白色") == state["negative"]
+    assert excluded("白色也可以了，排除红色") == ["黑色", "红色"]
+    assert excluded("取消排除白色") == ["黑色"]
+    assert excluded("清空排除，排除蓝色") == ["蓝色"]
+    assert excluded(
+        "请避开红色",
+        {
+            "operations": [
+                {"op": "ADD", "value": "红色", "quote": "避开红色"},
+                {"op": "REMOVE", "value": "黑色", "quote": "接受黑色"},
+            ]
+        },
+    ) == ["白色", "黑色", "红色"]
+    assert (
+        excluded("白色还是不行", {"operations": [{"op": "CLEAR"}]}) == state["negative"]
+    )
+
+
+def test_scoped_extraction():
+    q = "同事要3000元的手机，当前选500元的跑鞋"
+    plan = Plan("guide", budget=3000, extraction={"focus": "当前选500元的跑鞋"})
+    focus = task_state.focus(q, plan)
+    assert task_state.resolve(focus, {}, plan) == {
+        "budget": 500,
+        "family": "鞋",
+        "category": "运动鞋服",
+    }
+    assert task_state.focus(q, Plan("guide", extraction={"focus": "7000元电脑"})) == q
+    assert (
+        task_state.focus("同事想买手机，我自己要跑鞋，白色还是不行", Plan("guide"))
+        == "我自己要跑鞋，白色还是不行"
+    )
+    assert task_state.focus("朋友要手机，我自己想买鞋", Plan("guide")) == "我自己想买鞋"
+
+
+def test_semantic_excerpt_and_omission():
+    tail = "但拆封后不支持退货。"
+    text = "支持七天退货。" + "商品包装说明。" * 80 + tail
+    excerpt = tb.slim({"chunk_id": "c", "text": text}, 2)["text"]
+    assert (
+        len(excerpt) <= 96
+        and excerpt.startswith("支持七天退货。")
+        and excerpt.endswith(tail)
+    )
+    large = "支持退款。但" + "特别说明" * 150 + "不适用。"
+    assert tb.slim({"chunk_id": "c", "text": large}, 2)["text"] == large
+    assert (
+        json.loads(tb.tool_payload({"chunk_id": "c", "text": large}, 100))["status"]
+        == "tool_payload_omitted"
+    )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"product_id": "小", "name": "字" * 4500},
+        {"unknown": {"field": "大" * 5000}},
+        [{"chunk_id": "x", "text": "长" * 5000}],
+        {"product_id": "a", "extra": "大" * 9000, "price": 99},
+    ],
+)
+def test_exact_tool_limit(row):
+    result = tb.tool_payload(row)
+    assert len(result) <= 3500 and json.loads(result)
+    assert len(tb.tool_payload(row, 2)) <= 2
+
+
+def test_measure_streams(monkeypatch):
+    from types import SimpleNamespace
+
+    events = []
+    trace = SimpleNamespace(
+        write=lambda stage, kind, **stats: events.append((stage, kind, stats))
+    )
+
+    def fake(payload, structured):
+        lines = [
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "x",
+                                    "function": {"name": "search", "arguments": "{"},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [{"index": 0, "function": {"arguments": "}"}}]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 12},
+                },
+            },
+        ]
+        yield from llm._deltas(
+            [("data: " + json.dumps(x)).encode() for x in lines], payload
+        )
+
+    monkeypatch.setattr(llm, "_request_stream", fake)
+    p = {"model": "stats-only", "messages": []}
+    message = llm.measured(trace, "fc", llm._collect, p)["choices"][0]["message"]
+    assert message["tool_calls"][0]["function"]["arguments"] == "{}"
+    assert events[0][:2] == ("fc", "token_usage")
+    assert events[0][2]["cached_tokens"] == 12
+    assert 0 <= events[0][2]["ttft_ms"] <= events[0][2]["duration_ms"]
+    llm.measured(trace, "planner", llm.record_usage, p, {"usage": {}})
+    assert events[-1][2]["ttft_ms"] is None and events[-1][2]["cached_tokens"] is None
+    assert llm._stage.get() == ("other", None)

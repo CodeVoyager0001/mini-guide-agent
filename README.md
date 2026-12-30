@@ -175,3 +175,12 @@ MODEL_TOKENIZERS='{"qwen3.5-flash":"E:/models/qwen3.5-flash/tokenizer.json","qwe
 ```
 
 未匹配或加载失败时使用启发式估算。即使使用匹配分词器，服务端聊天模板也可能带来偏差。普通和流式响应返回 usage 时，按模型和是否携带工具分别校准后续输入估算。校准系数仅在当前进程有效，可在 `token_usage` 日志查看。对不支持流式用量的网关可设置 `LLM_STREAM_USAGE=0`。
+
+### 任务更新、证据回查与模型统计
+
+- 导购规划在原 JSON 响应中附带 `extraction`。模型可提出当前主体原文、排除操作和背景摘录。后端验证原文与适用范围，明确规则优先。多主体且能定位本人需求时，优先检索本人对应的品类和预算。每次导购只选择一个检索焦点，不会同时生成多个人的独立清单。
+- `task_update.operations` 记录排除条件变更。“不要白色”对应 ADD，“白色还是不行”在已有排除时对应 KEEP，“取消排除白色”对应 REMOVE，“清空排除”对应 CLEAR。单独提及不会删除原有条件。
+- 同账号同会话的成功导购会增量更新场景、对象、需求、原因、规格五类摘要。每类保留一个最近的原文摘录及消息 ID，作为历史背景参与预算裁剪。摘要不替代 P1 硬约束。换品类、临时任务和无痕请求有独立边界。
+- 知识资料按句子和换行切分，保护首尾句、条件和例外及相邻句。保护内容过长时保留原段，必要时整体退出模型上下文。工具消息在 JSON 序列化后复检 3500 字符上限，超限逐级缩减，极端情况下返回 `tool_payload_omitted`。
+- 管理员从 trace 的 `task_update.background` 获取消息 ID，通过 `GET /api/v1/admin/agent/runs/{rid}/sources/{mid}` 查阅同一任务引用的用户原话。从 `tool_observation.raw_seq` 获取快照序号，通过 `GET /api/v1/admin/agent/runs/{rid}/observations/{seq}` 回查当时只读商品、知识、图片搜索工具成功返回的完整数据。快照与运行轨迹一起保存，增加数据库占用，不追溯旧版本未保存的字段。普通 trace 不直接返回完整快照。
+- `planner`、`fc`、`answer` 的 `token_usage` 事件分别记录模型用量、`cached_tokens`、`ttft_ms` 和 `duration_ms`。TTFT 计至首次非空正文或工具调用增量，不计角色和思考片段。网关未上报缓存时记为 null。关闭规划与工具流式调用可设置 `LLM_STAGE_STREAM=0`，此时 TTFT 为 null。Qwen3.5/3.6 的这三个流式阶段默认请求关闭深度思考，可分别用 `LLM_PLANNER_THINKING=1`（规划和工具）和 `LLM_ANSWER_THINKING=1`（回答）恢复服务端默认行为。

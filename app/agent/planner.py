@@ -100,6 +100,7 @@ class Plan:
     keywords: list[str] = field(default_factory=list)
     source: str = "rules"  # rules / llm —— 用于 trace 区分决策来源
     guide_type: str | None = None  # product / compare / outfit / browse（仅 guide 意图有意义）
+    extraction: dict = field(default_factory=dict)
 
 
 SERVICES = {
@@ -285,16 +286,29 @@ def decide_rules(content: str) -> Plan:
 def decide_llm(content: str, history: list[dict] | None = None) -> Plan:
     from .. import configcenter, token_budget
     from ..config import settings
-    system=prompts.get("planner_system")
-    model=configcenter.get("ai.planner_model",settings.ai_small_model)
-    past=list(history or [])
+
+    system = (
+        prompts.get("planner_system")
+        + """
+在同一 JSON 增加 "extraction":{"focus":"","operations":[],"background":{}}，仅依据当前用户原话抽取，缺失字段留空。
+focus 为本轮实际要买的一个主体、品类及其条件的连续原文（含预算）；只有多主体或跨品类时使用。不要混合不同对象；不明确时留空。
+operations 为数组，每项 {"op":"ADD|REMOVE|KEEP|CLEAR","value":"排除词","quote":"包含该词和意图的连续原文"}。
+拒绝用 ADD，明确重新接受用 REMOVE，继续拒绝或不明确用 KEEP，明确取消全部排除用 CLEAR。
+background 为对象，键限 场景、对象、需求、原因、规格，每个值是原文中对应的短语，不含预算和排除词。不要推测。
+"""
+    )
+    model = configcenter.get("ai.planner_model", settings.ai_small_model)
+    past = list(history or [])
     while True:
-        user_prompt=f"对话历史（从旧到新，JSON）：{json.dumps(past,ensure_ascii=False)}\n当前用户消息：{content}"
-        if token_budget.count(model,token_budget.messages(system,user_prompt))+token_budget.RESERVE<=configcenter.get_int("context.max_tokens",8000):
+        user_prompt = f"对话历史（从旧到新，JSON）：{json.dumps(past, ensure_ascii=False)}\n当前用户消息：{content}"
+        if token_budget.count(
+            model, token_budget.messages(system, user_prompt)
+        ) + token_budget.RESERVE <= configcenter.get_int("context.max_tokens", 8000):
             break
-        if not past:raise ValueError("context_limit")
+        if not past:
+            raise ValueError("context_limit")
         past.pop(0)
-    data = llm.chat_json(system,user_prompt)
+    data = llm.chat_json(system, user_prompt)
     intent = str(data.get("intent", "")).strip()
     if intent not in ALLOWED_INTENTS:
         raise ValueError(f"非法 intent: {intent}")
@@ -303,18 +317,26 @@ def decide_llm(content: str, history: list[dict] | None = None) -> Plan:
         category = None
     budget_raw = data.get("budget")
     budget = float(budget_raw) if isinstance(budget_raw, (int, float)) else None
-    keywords = [str(item).strip() for item in (data.get("keywords") or []) if str(item).strip()][:6]
+    keywords = [
+        str(item).strip() for item in (data.get("keywords") or []) if str(item).strip()
+    ][:6]
     guide_type = data.get("guide_type")
     if guide_type not in ALLOWED_GUIDE_TYPES:
         guide_type = None
     if intent == "guide" and guide_type is None:
         guide_type = "product"
+    extracted = data.get("extraction")
+    extracted = extracted if isinstance(extracted, dict) else {}
     return Plan(
         intent=intent,
         category_name=category,
         budget=budget,
         keywords=keywords,
         source="llm",
+        extraction={
+            key: extracted.get(key, data.get(key))
+            for key in ("focus", "operations", "background")
+        },
         guide_type=guide_type,
     )
 

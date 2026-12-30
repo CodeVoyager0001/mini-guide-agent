@@ -66,7 +66,12 @@ def run_view(r):
 
 
 def trace_view(db, r):
-    rows = db.scalars(select(AgentTraceEvent).filter_by(run_id=r.id).order_by(AgentTraceEvent.id))
+    rows = db.scalars(
+        select(AgentTraceEvent)
+        .filter_by(run_id=r.id)
+        .where(AgentTraceEvent.event_type != "raw_observation")
+        .order_by(AgentTraceEvent.id)
+    )
     return {
         "items": [
             dict(

@@ -18,7 +18,7 @@ from ..catalog import page as paginate
 from ..commerce import check
 from ..config import ROOT
 from ..db import get_db
-from ..models import AgentRun, StoredFile
+from ..models import AgentRun, AgentTraceEvent, Message, StoredFile
 from ..rag import retriever, vector
 from .agent_routes import run_view, trace_view
 
@@ -46,6 +46,44 @@ def trace(rid: str, db: DB):
     run = db.get(AgentRun, rid)
     check(run, "运行不存在", "not_found", 404)
     return trace_view(db, run)
+
+
+@router.get("/admin/agent/runs/{rid}/observations/{seq}")
+def observation(rid: str, seq: int, db: DB):
+    row = db.scalar(
+        select(AgentTraceEvent).filter_by(
+            run_id=rid, seq=seq, event_type="raw_observation"
+        )
+    )
+    check(row and db.get(AgentRun, rid), "原始工具资料不存在", "not_found", 404)
+    return {
+        "run_id": rid,
+        "seq": seq,
+        "tool": row.payload["tool"],
+        "data": row.payload["data"],
+    }
+
+
+@router.get("/admin/agent/runs/{rid}/sources/{mid}")
+def source(rid: str, mid: str, db: DB):
+    run = db.get(AgentRun, rid)
+    check(
+        run
+        and any(
+            item["message_id"] == mid
+            for item in (run.plan_json or {}).get("background", {}).values()
+        ),
+        "摘要来源不存在",
+        "not_found",
+        404,
+    )
+    message = db.scalar(
+        select(Message).filter_by(
+            id=mid, session_id=run.session_id, account_id=run.account_id, role="user"
+        )
+    )
+    check(message, "原消息不存在", "not_found", 404)
+    return {"message_id": mid, "turn_no": message.turn_no, "content": message.content}
 
 
 @router.get("/admin/vector/status")

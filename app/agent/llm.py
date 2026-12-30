@@ -8,6 +8,8 @@
 
 import json
 import os
+import time
+from contextvars import ContextVar, copy_context
 import logging
 import urllib.error
 import urllib.request
@@ -32,21 +34,68 @@ def enabled() -> bool:
 
 def prepare(payload):
     cap = configcenter.get_int("context.max_tokens", 8000)
-    cost = token_budget.count(payload["model"], payload["messages"], payload.get("tools"))
+    cost = token_budget.count(
+        payload["model"], payload["messages"], payload.get("tools")
+    )
     if cost + token_budget.RESERVE > cap:
         raise ValueError("context_limit")
     payload["max_tokens"] = token_budget.RESERVE
 
 
-def record_usage(payload, data):
+_stage = ContextVar("llm_stage", default=("other", None))
+
+
+def measured(trace, stage, func, *args):
+    # Keep the observer local to this invocation even when the SSE iterator
+    # resumes on a different worker thread.
+    ctx = copy_context()
+    ctx.run(_stage.set, (stage, trace))
+    result = ctx.run(func, *args)
+    if hasattr(result, "__next__"):
+        return iter(lambda: ctx.run(next, result, None), None)
+    return result
+
+
+def record_usage(payload, data, started=None, first=None):
+    usage = data.get("usage") or {}
     stats = token_budget.calibrate(
-        payload["model"], payload["messages"], payload.get("tools"), data.get("usage")
+        payload["model"], payload["messages"], payload.get("tools"), usage
+    ) or {"model": payload["model"]}
+    details = (
+        usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
     )
-    if stats:
-        logging.getLogger(__name__).info("token_usage %s", json.dumps(stats))
+    cached = details.get(
+        "cached_tokens",
+        usage.get("cached_tokens", usage.get("prompt_cache_hit_tokens")),
+    )
+    stage, trace = _stage.get()
+    stats.update(
+        cached_tokens=cached,
+        ttft_ms=first,
+        duration_ms=round((time.monotonic() - started) * 1000, 2)
+        if started is not None
+        else None,
+        streaming=bool(payload.get("stream")),
+    )
+    logging.getLogger(__name__).info(
+        "token_usage %s", json.dumps(dict(stats, stage=stage))
+    )
+    if trace is not None:
+        trace.write(stage, "token_usage", **stats)
 
 
 def _post_chat(payload: dict) -> dict:
+    if (
+        _stage.get()[0] in ("planner", "fc")
+        and os.getenv("LLM_STAGE_STREAM", "1") == "1"
+    ):
+        try:
+            return _collect(payload)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (400, 422):
+                raise
+            exc.close()
+    started = time.monotonic()
     prepare(payload)
     url, key = endpoint()
     request = urllib.request.Request(
@@ -56,9 +105,11 @@ def _post_chat(payload: dict) -> dict:
     )
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
+    with urllib.request.urlopen(
+        request, timeout=settings.ai_timeout_seconds
+    ) as response:
         data = json.loads(response.read().decode("utf-8"))
-        record_usage(payload, data)
+        record_usage(payload, data, started)
         return data
 
 
@@ -107,35 +158,90 @@ def chat_tools(
     return data["choices"][0]["message"]
 
 
-def _iter_stream(response, payload=None):
-    for raw_line in response:
-        line = raw_line.decode("utf-8").strip()
-        if not line.startswith("data:"):
-            continue
-        chunk = line[len("data:") :].strip()
-        if chunk == "[DONE]":
-            break
-        try:
-            event = json.loads(chunk)
-            if payload and event.get("usage"):
-                record_usage(payload, event)
-            delta = event["choices"][0]["delta"].get("content")
-        except (KeyError, IndexError, json.JSONDecodeError):
-            continue
-        if delta:
-            yield delta
+def _deltas(response, payload=None, started=None):
+    started = time.monotonic() if started is None else started
+    first = None
+    usage = {}
+    try:
+        for raw_line in response:
+            line = raw_line.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = line[len("data:") :].strip()
+            if chunk == "[DONE]":
+                break
+            try:
+                event = json.loads(chunk)
+                if event.get("usage"):
+                    usage = event["usage"]
+                delta = event["choices"][0]["delta"]
+            except (KeyError, IndexError, json.JSONDecodeError):
+                continue
+            if delta.get("content") or delta.get("tool_calls"):
+                if first is None:
+                    first = round((time.monotonic() - started) * 1000, 2)
+                yield delta
+    finally:
+        if payload:
+            record_usage(payload, {"usage": usage}, started, first)
+
+
+def _iter_stream(response, payload=None, started=None):
+    for delta in _deltas(response, payload, started):
+        if delta.get("content"):
+            yield delta["content"]
+
+
+def _collect(payload):
+    # Reassemble OpenAI streaming JSON / function calls by tool index.
+    text = []
+    calls = {}
+    for delta in _request_stream({**payload, "stream": True}, structured=True):
+        if delta.get("content"):
+            text.append(delta["content"])
+        for part in delta.get("tool_calls") or []:
+            call = calls.setdefault(
+                part.get("index", 0),
+                {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                },
+            )
+            call["id"] += part.get("id") or ""
+            for field in ("name", "arguments"):
+                call["function"][field] += (part.get("function") or {}).get(field) or ""
+    message = {"role": "assistant", "content": "".join(text)}
+    if calls:
+        message["tool_calls"] = [calls[k] for k in sorted(calls)]
+    return {"choices": [{"message": message}]}
 
 
 def stream_messages(
     messages: list[dict], model: str | None = None, temperature: float = 0.4
 ):
-    payload = {
-        "model": model or configcenter.get("ai.chat_model", settings.ai_large_model),
-        "messages": messages,
-        "temperature": temperature,
-        "stream": True,
-    }
+    yield from _request_stream(
+        {
+            "model": model
+            or configcenter.get("ai.chat_model", settings.ai_large_model),
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+    )
+
+
+def _request_stream(payload, structured=False):
+    started = time.monotonic()
     prepare(payload)
+    stage = _stage.get()[0]
+    setting = "LLM_ANSWER_THINKING" if stage == "answer" else "LLM_PLANNER_THINKING"
+    if (
+        stage in ("planner", "fc", "answer")
+        and payload["model"].lower().startswith(("qwen3.5", "qwen3.6"))
+        and os.getenv(setting, "0") == "0"
+    ):
+        payload["enable_thinking"] = False
     if os.getenv("LLM_STREAM_USAGE", "1") == "1":
         payload["stream_options"] = {"include_usage": True}
     url, key = endpoint()
@@ -146,17 +252,28 @@ def stream_messages(
     )
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {key}")
-    try:
-        response = urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds)
-    except urllib.error.HTTPError as exc:
-        if exc.code not in (400, 422) or "stream_options" not in payload:
-            raise
-        exc.close()
-        payload.pop("stream_options")
-        request.data = json.dumps(payload, ensure_ascii=True).encode()
-        response = urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds)
+    while True:
+        try:
+            response = urllib.request.urlopen(
+                request, timeout=settings.ai_timeout_seconds
+            )
+            break
+        except urllib.error.HTTPError as exc:
+            optional = next(
+                (
+                    key
+                    for key in ("enable_thinking", "stream_options")
+                    if key in payload
+                ),
+                None,
+            )
+            if exc.code not in (400, 422) or not optional:
+                raise
+            exc.close()
+            payload.pop(optional)
+            request.data = json.dumps(payload, ensure_ascii=True).encode()
     with response:
-        yield from _iter_stream(response, payload)
+        yield from (_deltas if structured else _iter_stream)(response, payload, started)
 
 
 def chat_stream(system: str, user: str, model: str | None = None):

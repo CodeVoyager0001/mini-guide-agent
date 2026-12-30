@@ -77,7 +77,9 @@ def read(db, trace, intent, name, **params):
         # 超时后工作线程可能还在运行。每个只读尝试使用独立会话。
         with Session(bind=bind) as local:
             if name == "search_knowledge":
-                return tools.ToolResult(True, {"items": retriever.search(local, **params)})
+                return tools.ToolResult(
+                    True, {"items": retriever.search(local, **params)}
+                )
             return getattr(tools, name)(db=local, **params)
 
     start = time.monotonic()
@@ -92,7 +94,9 @@ def read(db, trace, intent, name, **params):
         trace=trace,
         intent=intent,
         name=name,
-        cache_params={**params, "_owner": trace.run.account_id} if personalized else params,
+        cache_params={**params, "_owner": trace.run.account_id}
+        if personalized
+        else params,
         runner=runner,
     )
     if result.ok:
@@ -102,9 +106,25 @@ def read(db, trace, intent, name, **params):
     records = result.data.get("items", [])
     if name == "get_product" and result.data.get("product"):
         records = [result.data["product"]]
+    raw_seq = None
+    if result.ok and name in {
+        "search_products",
+        "get_product",
+        "search_knowledge",
+        "search_by_image",
+    }:
+        # Snapshot before later get_product enrichments mutate the search card.
+        trace.write(
+            "archive",
+            "raw_observation",
+            tool=name,
+            data=json.loads(token_budget.dump(result.data)),
+        )
+        raw_seq = trace.seq
     trace.write(
         "tool",
         "tool_observation",
+        raw_seq=raw_seq,
         archive=[compact(x) for x in records],
         tool=name,
         ok=result.ok,
@@ -210,6 +230,7 @@ def guide(db, trace, plan, q, history, category):
         category_name=pick_category(q) or plan.category_name,
         keywords=list(dict.fromkeys(plan.keywords + extract_keywords(q))),
         budget=budget,
+        resolved_negative=True,
         negative=trace.task.get("negative", []),
         limit=1
         if re.search("只推荐一|只要一", q)
@@ -224,7 +245,7 @@ def guide(db, trace, plan, q, history, category):
         trace.task["budget"] = budget
     trace.run.plan_json = {
         **trace.run.plan_json,
-        "task": trace.resume_task if re.search(task_state.TEMP, q) else trace.task,
+        "task": trace.resume_task if trace.temporary else trace.task,
     }
 
     items = []
@@ -241,10 +262,9 @@ def guide(db, trace, plan, q, history, category):
                 and args["budget"] > 0
             ):
                 params["budget"] = args["budget"]
-            for field in ("negative", "keywords"):
-                value = args.get(field)
-                if isinstance(value, list) and all(isinstance(w, str) for w in value):
-                    params[field] = (params.get(field) or []) + value[:8]
+            value = args.get("keywords")
+            if isinstance(value, list) and all(isinstance(w, str) for w in value):
+                params["keywords"] = params["keywords"] + value[:8]
             if args.get("query") and isinstance(args["query"], str):
                 params["keywords"].append(args["query"][:100])
             if (
@@ -299,12 +319,14 @@ def guide(db, trace, plan, q, history, category):
                 trace.write("fc", "context_limit", overflow=fitted.overflow or "tools")
                 break
             try:
-                response = llm.chat_tools(messages, schemas)
+                response = llm.measured(trace, "fc", llm.chat_tools, messages, schemas)
                 calls = response.get("tool_calls", []) or []
                 if not calls or not isinstance(calls, list):
                     break
                 calls = calls[:remaining]
-                messages.append({"role": "assistant", "tool_calls": calls, "content": ""})
+                messages.append(
+                    {"role": "assistant", "tool_calls": calls, "content": ""}
+                )
                 for call in calls:
                     remaining -= 1
                     function = call["function"]
@@ -316,20 +338,11 @@ def guide(db, trace, plan, q, history, category):
                         args = {}
                     trace.write("fc", "tool_call", name=name, args=args)
                     data = execute(name, args)
-                    # Keep the protocol valid; never slice a serialized JSON value.
-                    if isinstance(data, dict) and len(token_budget.dump(data)) > 3500:
-                        data = token_budget.slim(data, 2)
-                    if isinstance(data, list) and data:
-                        data = [token_budget.slim(x, 1) for x in data]
-                        while data and len(token_budget.dump(data)) > 3500:
-                            data.pop()
-                        if not data:
-                            data = {"status": "tool_payload_omitted"}
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call["id"],
-                            "content": token_budget.dump(data),
+                            "content": token_budget.tool_payload(data),
                         }
                     )
             except Canceled:
@@ -353,17 +366,22 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
     q = message.content
     items, docs = [], []
     if plan.intent == "guide":
-        system, items, docs = guide(db, trace, plan, q, history, subintent(plan, q))
+        system, items, docs = guide(
+            db, trace, plan, trace.focus, history, subintent(plan, trace.focus)
+        )
     elif plan.intent == "image_search":
         ref = attachments[0] if attachments else {}
-        record = db.get(StoredFile, ref.get("file_id") or ref.get("attachment_id") or "")
+        record = db.get(
+            StoredFile, ref.get("file_id") or ref.get("attachment_id") or ""
+        )
         if not record or record.account_id != run.account_id:
             return "请先上传自己的商品图片，或补充文字描述。", [], [], None
         items = read(
             db, trace, "image_search", "search_by_image", file_path=record.path, top_k=3
         ).get("items", [])
         system = (
-            prompts.get("guide_system") + "\n仅描述图片检索出的相似候选，不确认真实型号。"
+            prompts.get("guide_system")
+            + "\n仅描述图片检索出的相似候选，不确认真实型号。"
         )
     elif plan.intent == "knowledge_qa":
         docs = read(
@@ -395,7 +413,8 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
     }.get(plan.intent)
     reason = (
         "tool_error"
-        if primary in trace.failures or ("search_knowledge" in trace.failures and not items)
+        if primary in trace.failures
+        or ("search_knowledge" in trace.failures and not items)
         else "mandatory_overflow"
         if fitted.overflow
         else "evidence_exhausted"
@@ -595,7 +614,9 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
             if attachments or blocked
             else memory.relevant(db, run.session_id, user_message)
         )
-        trace.write("memory", "retrieve", turns=len(history), attachments=len(attachments))
+        trace.write(
+            "memory", "retrieve", turns=len(history), attachments=len(attachments)
+        )
         start = time.monotonic()
         from .. import long_memory as lm
 
@@ -616,21 +637,76 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
             else:
                 trace.write("memory", "command")
         else:
-            prior = task_state.previous(db, run) if not attachments else {}
-            reset = task_state.boundary(q, prior) or bool(re.search(task_state.NO_LIMIT, q))
-            plan = decide(q, [] if reset else history, attachments)
+            previous = task_state.previous_plan(db, run) if not attachments else {}
+            prior = previous.get("task", {})
+            summary = previous.get("background", {})
+            reset = task_state.boundary(q, prior) or bool(
+                re.search(task_state.NO_LIMIT, q)
+            )
+            if summary and not reset:
+                history.append(
+                    {
+                        "role": "user",
+                        "content": "早期任务背景（仅供参考，当前请求优先）"
+                        + token_budget.dump({k: v["text"] for k, v in summary.items()}),
+                    }
+                )
+            plan = llm.measured(
+                trace, "planner", decide, q, [] if reset else history, attachments
+            )
+            changes = task_state.operations(q, prior, plan.extraction)
+            if (
+                prior
+                and plan.intent == "chit_chat"
+                and (
+                    any(op != "KEEP" for op, _ in changes)
+                    or (changes and re.search(task_state.REJECT, q))
+                    or re.search(task_state.NO_LIMIT + "|重置条件", q)
+                    or any(
+                        re.search(pattern, q, re.I)
+                        for pattern in task_state.SLOTS.values()
+                    )
+                )
+            ):
+                plan.intent = "guide"
+                plan.guide_type = "product"
             if plan.intent == "guide":
+                trace.focus = task_state.focus(q, plan)
+                trace.temporary = bool(re.search(task_state.TEMP, trace.focus))
                 trace.resume_task = prior
-                trace.task = task_state.resolve(q, prior, plan)
-                if reset:
+                trace.task = task_state.resolve(trace.focus, prior, plan)
+                if reset or trace.focus != q:
                     history = []
+                if not trace.temporary and not re.search("无痕|不记忆|不要参考", q):
+                    summary = task_state.summarize(
+                        {} if task_state.boundary(trace.focus, prior) else summary,
+                        trace.focus,
+                        user_message.id,
+                        plan.extraction,
+                    )
+                trace.write(
+                    "memory",
+                    "task_update",
+                    operations=task_state.operations(
+                        trace.focus, prior, plan.extraction
+                    ),
+                    background={}
+                    if trace.temporary or re.search("无痕|不记忆|不要参考", q)
+                    else summary,
+                    scoped=trace.focus != q,
+                )
 
         if plan.intent == "guide" and not attachments:
-            trace.prefs = lm.recall(db, run.account_id, q)
+            trace.prefs = lm.recall(db, run.account_id, trace.focus)
             if trace.prefs:
                 trace.write("memory", "long_recall", count=len(trace.prefs))
         run.intent = plan.intent
         run.plan_json = {**asdict(plan), "subintent": subintent(plan, q)}
+        run.plan_json.pop("extraction", None)
+        if plan.intent == "guide":
+            run.plan_json["background"] = (
+                {} if re.search("无痕|不记忆|不要参考", q) else summary
+            )
         trace.write(
             "planner",
             "plan",
@@ -721,7 +797,9 @@ def run_stream(db, run, user_message, attachments=None, reference_id=None):
                 "llm", "request", model=model, system=system, context_chars=len(prompt)
             )
             try:
-                for delta in llm.chat_stream(system, prompt):
+                for delta in llm.measured(
+                    trace, "answer", llm.chat_stream, system, prompt
+                ):
                     check(run)
                     value = guard.feed(delta)
                     if value:

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from threading import Lock
@@ -38,7 +39,10 @@ def tokenizer(model):
 def raw_count(model, messages, tools=None):
     # Include role envelopes and the nested JSON/tool payload, not just string contents.
     text = dump(
-        {"messages": messages, **({"tools": tools, "tool_choice": "auto"} if tools else {})}
+        {
+            "messages": messages,
+            **({"tools": tools, "tool_choice": "auto"} if tools else {}),
+        }
     )
     enc = tokenizer(model)
     if enc:
@@ -107,17 +111,89 @@ class BudgetResult:
         )
 
 
+# A condition and the rule it limits must travel together. If the pair cannot
+# fit, keep the entire chunk for the evidence eviction / local fallback path.
+CONDITION = re.compile(
+    r"但|除外|例外|除非|不含|不适用|不支持|不得|不能|不可|不予|仅|限于|前提|条件|若|如果|须|需|否则|适用于|有效期|超出|逾期|不享|except|unless|only if|however",
+    re.I,
+)
+
+
+def knowledge_excerpt(text, limit):
+    if len(text) <= limit:
+        return text
+    sentences = [x.strip() for x in re.split(r"(?<=[。！？!?])|\n+", text) if x.strip()]
+    if not sentences:
+        return ""
+    required = {0, len(sentences)-1}
+    for i, sentence in enumerate(sentences):
+        if CONDITION.search(sentence):
+            required.update(range(max(0, i - 1), min(len(sentences), i + 2)))
+    selected = sorted(required)
+
+    def render(indices):
+        return "".join(
+            ("… " if pos and idx > indices[pos - 1] + 1 else "") + sentences[idx] + "\n"
+            for pos, idx in enumerate(indices)
+        ).strip()
+
+    if len(render(selected)) > limit:
+        return text
+    for i in range(len(sentences)):
+        if i not in required:
+            candidate = sorted(selected + [i])
+            if len(render(candidate)) > limit:
+                break
+            selected = candidate
+    return render(selected)
+
+
+def tool_payload(data, limit=3500):
+    """Return complete JSON, including when even a single identifier is huge."""
+    if limit < 2:
+        raise ValueError("tool payload limit too small")
+    rows = data if isinstance(data, list) else [data]
+    for level in (0, 1, 2, 3):
+        if level in (1, 2):
+            rows = [slim(row, level) if isinstance(row, dict) else row for row in rows]
+        elif level == 3:
+            rows = [
+                {
+                    k: v
+                    for k, v in row.items()
+                    if k in ("product_id", "price", "stock", "name")
+                }
+                for row in rows
+                if isinstance(row, dict) and row.get("product_id")
+            ]
+        if not rows and level:
+            break
+        value = dump(rows if isinstance(data, list) else rows[0])
+        if len(value) <= limit:
+            return value
+        if level >= 2 and isinstance(data, list):
+            while len(rows) > 1:
+                rows.pop()
+                value = dump(rows)
+                if len(value) <= limit:
+                    return value
+    fallback = dump({"status": "tool_payload_omitted"})
+    return fallback if len(fallback) <= limit else "{}"
+
+
 def slim(row, level):
     result = dict(row)
     if row.get("product_id"):
         result.pop("description", None)
         if level == 1:
             if "selling_points" in result:
-                result["selling_points"] = [str(x)[:40] for x in result["selling_points"][:2]]
+                result["selling_points"] = [
+                    str(x)[:40] for x in result["selling_points"][:2]
+                ]
         else:
             result.pop("selling_points", None)
     if row.get("chunk_id") and len(row.get("text", "")) > (240 if level == 1 else 96):
-        result["text"] = row["text"][: 240 if level == 1 else 96] + "…"
+        result["text"] = knowledge_excerpt(row["text"], 240 if level == 1 else 96)
     return result
 
 
@@ -135,7 +211,10 @@ def fit_context(
     tools=None,
 ):
     r = BudgetResult(
-        list(history), [dict(e) for e in evidence], list(preferences or []), dict(task or {})
+        list(history),
+        [dict(e) for e in evidence],
+        list(preferences or []),
+        dict(task or {}),
     )
     r.factor = factor(model, tools)
 
@@ -181,7 +260,9 @@ def fit_context(
     if not fits():
         # Never silently remove mandatory facts. The caller serves a local fallback.
         empty = BudgetResult([], [], [], {})
-        p0 = math.ceil(raw_count(model, messages(system, empty.render(question)), tools) * r.factor)
+        p0 = math.ceil(
+            raw_count(model, messages(system, empty.render(question)), tools) * r.factor
+        )
         r.system_over_budget = p0 + output_reserve > max_tokens
         r.overflow = "P0" if r.system_over_budget else "P1"
     return r

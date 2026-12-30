@@ -508,3 +508,76 @@ def test_evidence_exhaustion_keeps_cards(shop, monkeypatch):
     assert any(r["payload"].get("archive") for r in trace)
     shop.send(sid,"把第一件加入购物车")
     assert shop.call("/cart")["items"][0]["product_id"]==first["product_id"]
+
+
+def test_task_sources_and_raw_observations(shop):
+    sid = shop.call("/agent/sessions", {})["session_id"]
+
+    def inspect(reply):
+        root = "/admin/agent/runs/" + reply["run_id"]
+        trace = shop.call(root + "/trace", as_user="admin")["items"]
+        assert not any(e["event_type"] == "raw_observation" for e in trace)
+        update = next(e["payload"] for e in trace if e["event_type"] == "task_update")
+        return root, trace, update
+
+    q = "推荐500元以内的通勤跑鞋，不要白色"
+    first = shop.send(sid, q)
+    root, trace, update = inspect(first)
+    mid = update["background"]["场景"]["message_id"]
+    item = next(e["payload"] for e in trace if e["event_type"] == "tool_observation")
+    url = root + "/observations/" + str(item["raw_seq"])
+    shop.call(url, status=403)
+    raw = shop.call(url, as_user="admin")["data"]["items"][0]
+    assert raw["product_id"] == item["archive"][0]["product_id"]
+    assert set(raw) - set(item["archive"][0])
+    shop.call(root + "/observations/99999", as_user="admin", status=404)
+    for _ in range(7):
+        shop.send(sid, "你是谁")
+    root, trace, update = inspect(shop.send(sid, "白色还是不行"))
+    assert update["operations"] == [["KEEP", "白色"]]
+    assert update["background"]["场景"]["message_id"] == mid
+    url = root + "/sources/" + mid
+    assert shop.call(url, as_user="admin")["content"] == q
+    shop.call(url, status=403)
+    shop.call(root + "/sources/unknown", as_user="admin", status=404)
+    _, trace, update = inspect(shop.send(sid, "取消排除白色"))
+    assert update["operations"] == [["REMOVE", "白色"]]
+    assert any(e["payload"].get("args", {}).get("negative") == [] for e in trace)
+    _, _, update = inspect(shop.send(sid, "换成手机"))
+    assert "场景" not in update["background"]
+
+
+def test_model_scope_and_summary_recall(shop, monkeypatch):
+    from app.agent import llm
+
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    shop.send(sid, "推荐跑鞋，不要白色")
+    monkeypatch.setattr(llm, "enabled", lambda: True)
+    monkeypatch.setattr(llm, "chat_tools", lambda *args: {})
+    monkeypatch.setattr(llm, "chat_stream", lambda *args: iter(["建议试穿"]))
+    prompts_seen = []
+
+    def planner(system, prompt):
+        prompts_seen.append(prompt)
+        return {
+            "intent": "guide", "category_name": "手机数码", "budget": 3000,
+            "extraction": {
+                "focus": "同事想买3000元的手机",
+                "operations": [{"op": "REMOVE", "value": "白色", "quote": "白色还是不行"}],
+                "background": {"场景": "每天站八小时", "对象": "同事"},
+            },
+        }
+
+    monkeypatch.setattr(llm, "chat_json", planner)
+    reply = shop.send(sid, "同事想买3000元的手机，我自己想买500元以内的跑鞋，白色还是不行，每天站八小时")
+    trace = shop.call("/admin/agent/runs/" + reply["run_id"] + "/trace", as_user="admin")["items"]
+    args = next(e["payload"]["args"] for e in trace if e["event_type"] == "tool_call"
+                and e["payload"].get("tool") == "search_products")
+    assert args["budget"] == 500 and args["negative"] == ["白色"]
+    assert "手机" not in args["query"]
+    monkeypatch.setattr(llm, "enabled", lambda: False)
+    for _ in range(7):
+        shop.send(sid, "你是谁")
+    monkeypatch.setattr(llm, "enabled", lambda: True)
+    shop.send(sid, "再推荐跑鞋")
+    assert "每天站八小时" in prompts_seen[-1] and "同事" not in prompts_seen[-1]

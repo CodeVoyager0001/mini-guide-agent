@@ -104,6 +104,7 @@ def search_products(
     limit=5,
     query="",
     negative=None,
+    resolved_negative=False,
     brands=None,
     browse=False,
     rerank=True,
@@ -119,7 +120,7 @@ def search_products(
     exclude_pattern = (
         r"(?:不要含|不要|排除|不含|不买)([\w-]{1,20}?)(?=的|[，、,。！？\s]|$)"
     )
-    excludes = list(negative or []) + re.findall(exclude_pattern, q)
+    excludes = list(negative or []) + ([] if resolved_negative else re.findall(exclude_pattern, q))
     positive = re.sub(exclude_pattern, "", q)
     excludes.extend(alias for x in list(excludes) for alias in ALIASES.get(x, []))
     groups = families(positive)
