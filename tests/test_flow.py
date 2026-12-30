@@ -581,3 +581,16 @@ def test_model_scope_and_summary_recall(shop, monkeypatch):
     monkeypatch.setattr(llm, "enabled", lambda: True)
     shop.send(sid, "再推荐跑鞋")
     assert "每天站八小时" in prompts_seen[-1] and "同事" not in prompts_seen[-1]
+
+
+def test_running_shoe_budget_followup_does_not_widen(shop):
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    result = shop.send(sid, "同事想买3000元的手机，我自己想买500元以内的跑鞋，不要白色，每天站八小时")
+    assert "尚未核实" in result["content"]
+    assert all("跑步鞋" in row["name"] for row in result["blocks"][0]["items"])
+    limited = shop.send(sid, "白色还是不行，预算改为350元，再推荐几双")
+    assert "跑鞋" in limited["content"] and "350" in limited["content"]
+    assert not any(block["type"] == "product_cards" for block in limited["blocks"])
+    restored = shop.send(sid, "取消排除白色，预算改回500元，推荐跑鞋")
+    assert "尚未核实" not in restored["content"] and restored["blocks"][0]["items"]
+    assert shop.send(sid, "推荐300元以内的休闲鞋")["blocks"][0]["items"]

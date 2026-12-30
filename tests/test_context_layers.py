@@ -132,6 +132,7 @@ def test_scoped_extraction():
     assert task_state.resolve(focus, {}, plan) == {
         "budget": 500,
         "family": "鞋",
+        "shoe_types": ["跑鞋"],
         "category": "运动鞋服",
     }
     assert task_state.focus(q, Plan("guide", extraction={"focus": "7000元电脑"})) == q

@@ -95,6 +95,19 @@ def excluded(text, term):
     return name in text
 
 
+SHOE_TYPES = {
+    "跑鞋": ("跑步鞋", "跑鞋"),
+    "篮球鞋": ("篮球鞋",),
+    "徒步鞋": ("徒步鞋", "登山鞋"),
+    "休闲鞋": ("休闲鞋",),
+    "拖鞋": ("拖鞋",),
+}
+
+
+def shoe_types(query):
+    return [kind for kind, names in SHOE_TYPES.items() if any(t in query for t in names)]
+
+
 def search_products(
     db,
     *,
@@ -191,14 +204,15 @@ def search_products(
             continue
         relevance = hit * 1.6 + sum(1 for w in words if w in text) + sim * 2
         pool.append((p, relevance, text))
-    # A preferred brand must not promote another type of shoe above a running shoe.
-    shoe_types = {"跑鞋": ("跑步鞋","跑鞋"), "篮球鞋": ("篮球鞋",), "徒步鞋": ("徒步鞋","登山鞋")}
-    for terms in shoe_types.values():
-        if any(t in positive for t in terms):
-            matching = [row for row in pool if any(t in row[0].name or t == (row[0].attributes or {}).get("sub_category") for t in terms)]
-            if matching:
-                pool = matching
-            break
+    # A price ceiling must never silently widen a specific footwear request.
+    kinds = shoe_types(positive)
+    if kinds:
+        terms = tuple(term for kind in kinds for term in SHOE_TYPES[kind])
+        pool = [
+            row for row in pool
+            if any(t in row[0].name or t == (row[0].attributes or {}).get("sub_category")
+                   for t in terms)
+        ]
     sparse = retriever.bm25(tokens, [retriever.terms(t) for _, _, t in pool])
     scored = sorted(
         [(p, base + bm * 0.12, t) for (p, base, t), bm in zip(pool, sparse)],

@@ -174,7 +174,7 @@ def focus(q, plan):
 
 
 SLOTS = {
-    "场景": "通勤|跑步|运动|户外|上班|旅行|出差|日常|办公|健身|爬山",
+    "场景": r"每天站|久站|通勤|跑步(?!鞋)|运动(?!鞋)|户外|上班|旅行|出差|日常|办公|健身|爬山",
     "对象": "自己|家人|老人|孩子|妈妈|爸爸|学生|同事",
     "需求": "透气|轻便|防滑|防水|保湿|静音|续航|耐磨|舒适|拍照|防晒",
     "原因": "因为|由于|脚宽|敏感肌|过敏|脚背高|容易出汗",
@@ -252,6 +252,12 @@ def resolve(q, prior, plan):
     category = category or prior.get("category") or plan.category_name
     if family:
         state["family"] = family
+    if family == "鞋":
+        kinds = tools.shoe_types(q)
+        if not groups:
+            kinds = prior.get("shoe_types", [])
+        if kinds:
+            state["shoe_types"] = kinds
     if category:
         state["category"] = category
     budget = extract_budget(q)

@@ -219,7 +219,7 @@ def guide(db, trace, plan, q, history, category):
             )
     base_query = q
     if not tools.families(q) and trace.task.get("family"):
-        base_query = q + " " + trace.task["family"]
+        base_query = q + " " + " ".join(trace.task.get("shoe_types") or [trace.task["family"]])
     if last and not tools.families(q) and base_query == q:
         base_query = q + " " + last[0].get("category_name", "")
     budget = plan.budget
@@ -526,6 +526,8 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
             max((w for w in group if w in q.lower()), key=len)
             for group in tools.families(q)
         )
+        if trace.task.get("shoe_types"):
+            families = "、".join(trace.task["shoe_types"])
         scope = " ".join(s for s in (brands, families) if s)
         text = f"当前商品库没有找到符合条件的{scope or '商品'}。"
         if plan.budget:
@@ -562,6 +564,13 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
         trace.write("rag", "retrieve", citations=docs)
     if plan.intent == "knowledge_qa":
         blocks.append(actions.skill("after_sales_help"))
+    # Missing color metadata cannot prove that a color exclusion was satisfied.
+    # Keep candidates visible but avoid an unsupported free-form assurance.
+    colors = [v for v in trace.task.get("negative", []) if v.endswith("色")]
+    if items and colors:
+        text += "\n以上是候选商品，尚未核实可选配色，请先确认是否符合排除" + "、".join(colors) + "的要求。"
+        trace.write("catalog", "color_unverified", excluded=colors)
+        return text.strip(), blocks, follow, None
     generation = None
     if llm.enabled() and (items or docs) and not fitted.system_over_budget:
         prompt = prompt_text(q, fitted)
