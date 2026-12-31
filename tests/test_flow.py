@@ -594,3 +594,109 @@ def test_running_shoe_budget_followup_does_not_widen(shop):
     restored = shop.send(sid, "取消排除白色，预算改回500元，推荐跑鞋")
     assert "尚未核实" not in restored["content"] and restored["blocks"][0]["items"]
     assert shop.send(sid, "推荐300元以内的休闲鞋")["blocks"][0]["items"]
+
+
+def variant_product(shop, name, options):
+    category = shop.call("/categories")["items"][0]["category_id"]
+    return shop.call("/merchant/products", dict(
+        name=name, category_id=category, price="100", stock_quantity=10,
+        skus=[dict(name=" / ".join(specs.values()), specs=specs, price=price, stock=stock)
+              for specs, price, stock in options]), as_user="merchant")["productId"]
+
+
+def test_same_sku_constraints_followups_and_cart(shop):
+    pid = variant_product(shop, "云杉跑步鞋", [
+        ({"颜色":"羽沙白","鞋码":"42码"}, 120, 5),
+        ({"颜色":"黑色","鞋码":"41码"}, 150, 2),
+        ({"颜色":"黑色","鞋码":"42码"}, 160, 0),
+        ({"颜色":"冰川蓝","鞋码":"42码"}, 190, 3)])
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    def query(q):
+        return shop.send(sid,q)
+    assert not query("推荐200元内的黑色跑鞋，42码")["blocks"]
+    card = query("换成蓝色")["blocks"][0]["items"][0]
+    assert card["product_id"]==pid and card["price"]==190 and card["stock"]==3
+    assert "42码" in card["matched_spec"]
+    assert not query("预算降到180元")["blocks"]
+    assert query("预算改为200元")["blocks"]
+    query("把第一件加入购物车")
+    with db.SessionLocal() as session:
+        from app.models import CartItem
+        assert session.scalar(select(CartItem.sku_id)) == card["skuId"]
+        session.get(SKU,card["skuId"]).stock=0
+        session.commit()
+    assert "重新选择规格" in query("把第一件加入购物车")["content"]
+    assert not query("再推荐几双")["blocks"]
+
+
+def test_excluded_color_and_storage(shop):
+    variant_product(shop, "青山手机", [
+        ({"机身颜色":"羽沙白","存储":"12GB+256GB"}, 200, 3),
+        ({"机身颜色":"深空黑","存储":"8GB+128GB"}, 201, 3),
+        ({"机身颜色":"深空黑","存储":"12GB+256GB"}, 250, 2)])
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    answer=shop.send(sid,"推荐300元以内的256GB手机，不要白色")
+    item=answer["blocks"][0]["items"][0]
+    assert item["price"]==250 and item["stock"]==2 and not item["color_unverified"]
+    assert "深空黑" in item["matched_spec"]
+    assert not shop.send(sid,"换成512GB")["blocks"]
+
+
+def test_grouped_subjects_and_ordinal_safety(shop):
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    answer = shop.send(sid,"分别推荐，我自己要500元内的跑鞋，同事要300元内的休闲鞋")
+    groups = {b["subject"]: b["items"] for b in answer["blocks"]}
+    assert "跑步鞋" in groups["自己"][0]["name"]
+    assert "休闲鞋" in groups["同事"][0]["name"]
+    shop.send(sid,"把第一件加入购物车")
+    assert not shop.call("/cart")["items"]
+    shop.send(sid,"把同事的第一件加入购物车")
+    assert shop.call("/cart")["items"][0]["product_id"]==groups["同事"][0]["product_id"]
+
+
+def test_subtype_survives_price_changes(shop):
+    variant_product(shop, "星光头戴式耳机", [({"颜色":"黑色"}, 250, 2)])
+    variant_product(shop, "星光入耳式耳机", [({"颜色":"蓝色"}, 120, 2)])
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    assert shop.send(sid,"推荐300元以内的头戴式耳机")["blocks"]
+    assert not shop.send(sid,"预算改为150元")["blocks"]
+    assert shop.send(sid,"换成入耳式耳机")["blocks"]
+
+
+def test_grouped_followup_changes_only_one_subject(shop):
+    sid=shop.call("/agent/sessions",{})["session_id"]
+    shop.send(sid,"分别推荐，我自己要500元内的跑鞋，同事要300元内的休闲鞋")
+    changed=shop.send(sid,"同事的预算改为100元")
+    assert [b["subject"] for b in changed["blocks"]]==["自己"]
+    assert "同事：暂无" in changed["content"]
+    restored=shop.send(sid,"同事的预算提高到300元")
+    assert len(restored["blocks"])==2
+    assert all(x["price"]<=300 for x in next(b for b in restored["blocks"]
+        if b["subject"]=="同事")["items"])
+
+def test_model_usage_missing_samples_and_permissions(shop):
+    from app.models import AgentTraceEvent
+    with db.SessionLocal() as session:
+        for i,ms in enumerate((20,80,None)):
+            session.add(AgentTraceEvent(run_id="sample",seq=i,stage="planner",event_type="token_usage",
+                payload={"model":"example","prompt_tokens":50,"ttft_ms":ms}))
+        session.commit()
+    path="/admin/agent/model-usage"
+    shop.call(path,status=403)
+    result=shop.call(path,as_user="admin")["items"][0]
+    assert result["calls"]==3 and result["ttft_ms_samples"]==2
+    assert result["p95_ttft_ms"]==80 and result["prompt_tokens"]==150
+    assert result["cached_tokens"] is None
+
+
+def test_soft_size_and_current_color_override(shop):
+    variant_product(shop, "星桥跑步鞋", [
+        ({"颜色":"白色","鞋码":"41码"}, 110, 3),
+        ({"颜色":"黑色","鞋码":"42码"}, 120, 1)])
+    sid=shop.call("/agent/sessions",{})["session_id"]
+    shop.send(sid,"记住我穿42码")
+    answer=shop.send(sid,"推荐150元以内的跑鞋")
+    assert answer["blocks"][0]["items"][0]["price"]==120
+    shop.send(sid,"不要白色")
+    answer=shop.send(sid,"换成白色，41码")
+    assert answer["blocks"][0]["items"][0]["price"]==110

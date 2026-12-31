@@ -43,10 +43,11 @@ def sku_dict(row):
     }
 
 
-def card(db, p):
+def card(db, p, *, variants=None):
     cat = db.get(Category, p.category_id)
     merchant = db.get(Merchant, p.merchant_id)
-    variants = skus(db, p.id)
+    if variants is None:
+        variants = skus(db, p.id)
     first = next((s for s in variants if s.stock > 0), None)
     attr = p.attributes or {}
     return {

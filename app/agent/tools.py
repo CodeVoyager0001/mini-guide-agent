@@ -10,6 +10,7 @@ from .. import catalog, commerce, storage
 from ..models import Category, Product
 from ..rag import retriever, vector
 from .planner import BRANDS
+from . import variants
 
 
 @dataclass
@@ -22,7 +23,7 @@ FAMILIES = [
     ("鼠标", "mouse"),
     ("耳机", "耳麦"),
     ("平板", "ipad"),
-    ("电脑", "笔记本", "轻薄本", "macbook", "matebook", "thinkpad"),
+    ("电脑", "笔记本", "游戏本", "轻薄本", "macbook", "matebook", "thinkpad"),
     ("面霜", "保湿霜", "修护霜", "特护霜", "乳霜"),
     ("精华", "小棕瓶", "小黑瓶"),
     ("防晒", "防晒霜", "防晒乳"),
@@ -118,6 +119,8 @@ def search_products(
     query="",
     negative=None,
     resolved_negative=False,
+    requirements=None,
+    subtype=None,
     brands=None,
     browse=False,
     rerank=True,
@@ -135,6 +138,11 @@ def search_products(
     )
     excludes = list(negative or []) + ([] if resolved_negative else re.findall(exclude_pattern, q))
     positive = re.sub(exclude_pattern, "", q)
+    required = variants.requirements(q) if requirements is None else requirements
+    colors = [v for v in excludes if re.fullmatch(variants.COLORS, v)]
+    preferred = next((v for k,v in preferences or [] if k=="size"),"")
+    subtype_terms = next((mapping[subtype] for mapping in variants.SUBTYPES.values() if subtype in mapping), ())
+
     excludes.extend(alias for x in list(excludes) for alias in ALIASES.get(x, []))
     groups = families(positive)
     wanted = brands or facets(positive)
@@ -142,7 +150,7 @@ def search_products(
         w for b in wanted for w in ALIASES.get(b, [])
     ]
     stmt = catalog.visible().where(Product.stock > 0)
-    if budget is not None:
+    if budget is not None and not (required or colors or preferred):
         stmt = stmt.where(Product.price <= budget)
     categories = (
         set(CATEGORIES.get(category_name, (category_name,))) if category_name else set()
@@ -182,7 +190,9 @@ def search_products(
             for t in category_terms
         ):
             continue
-        if any(excluded(text, x) for x in excludes if x):
+        if subtype_terms and not any(t in title for t in subtype_terms):
+            continue
+        if any(excluded(text, x) for x in excludes if x and x not in colors):
             continue
         if groups and not any(t in title for group in groups for t in group):
             if not (category_name == "手机数码" and "phone" in title and ("手机" in q)):
@@ -240,7 +250,20 @@ def search_products(
         ]
     items = []
     for p, s, _ in scored:
-        item = catalog.card(db, p)
+        rows = catalog.skus(db, p.id)
+        item = catalog.card(db, p, variants=rows)
+        if required or colors or preferred:
+            match = variants.choose(rows, required, colors, budget, preferred)
+            if match:
+                if match["color_unverified"] and any(excluded(text_of(p),v) for v in colors):
+                    continue
+                item.update(match)
+                item["stock"] = min(p.stock, match["stock"])
+            elif required or rows or any(excluded(text_of(p),v) for v in colors):
+                continue
+            elif colors:
+                item["color_unverified"] = True
+
         if item["stockStatus"] != "in_stock" or (
             budget is not None and item["price"] > budget
         ):

@@ -121,7 +121,7 @@ def save(db, p, cat, k, v, source="manual", sid=""):
             continue
         same = m.kind == k and m.value.lower() == v.lower()
         conflict = (k in ("size", "budget") and m.kind == k) or (
-            {k, m.kind} == {"like", "avoid"} and v.lower() == m.value.lower()
+            {k, m.kind} == {"like", "avoid"} and preference_key(v) == preference_key(m.value)
         )
         if same or conflict:
             if not explicit and m.source in ("manual", "explicit"):
@@ -269,6 +269,11 @@ def behavior(db, uid):
     )
 
 
+def preference_key(value):
+    value = value.casefold()
+    return next((brand for brand, aliases in tools.ALIASES.items() if value in aliases), value)
+
+
 def recall(db, uid, q):
     if re.search(TEMP + "|" + SECRET, q):
         return []
@@ -276,7 +281,22 @@ def recall(db, uid, q):
     if not p or not p.enabled:
         return []
     cat = category(q)
-    rows = [m for m in active(db, uid) if m.category in ("通用", cat)][:100]
+    # Resolve contradictory preferences before semantic ranking. Otherwise
+    # a stale high-hit general preference can overrule an explicit correction.
+    winners = {}
+    for m in active(db, uid):
+        if m.category not in ("通用", cat):
+            continue
+        if m.kind in ("size", "budget"):
+            key = (m.kind, "")
+        elif m.kind in ("like", "avoid"):
+            key = ("preference", preference_key(m.value))
+        else:
+            key = (m.kind, m.value)
+        priority = (m.source in ("manual","explicit"), m.category == cat, m.created)
+        if key not in winners or priority > winners[key][0]:
+            winners[key] = (priority,m)
+    rows = [m for _,m in winners.values()][:100]
     if not rows and not p.learn:
         return []
     ids = [m.id for m in rows]
@@ -337,7 +357,7 @@ def recall(db, uid, q):
             stats = behavior(db, uid)
             redis_state.set_json(key, stats, 60)
         result.extend(
-            ("behavior", v) for v in stats["brands"] if valid("like", v) and ("avoid", v) not in result
+            ("behavior", v) for v in stats["brands"] if valid("like", v) and ("preference", preference_key(v)) not in winners
         )
         if cat == "通用":
             result.extend(

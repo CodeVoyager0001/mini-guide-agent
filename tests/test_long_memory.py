@@ -126,3 +126,14 @@ def test_memory_crud_does_not_mix_categories(db):
     lm.clear(db, "u")
     db.commit()
     assert not lm.recall(db, "u", "推荐一双跑鞋")
+
+def test_explicit_category_beats_conflicting_global_and_expires(db):
+    p = lm.profile(db, "a", True)
+    lm.save(db, p, "通用", "like", "Nike")
+    lm.save(db, p, "鞋", "avoid", "耐克")
+    db.commit()
+    assert lm.recall(db,"a","推荐跑鞋") == [("avoid","耐克")]
+    assert lm.recall(db,"a","推荐外套") == [("like","Nike")]
+    next(m for m in lm.active(db,"a") if m.category=="鞋").expires=time.time()-1
+    db.commit()
+    assert lm.recall(db,"a","推荐跑鞋") == [("like","Nike")]

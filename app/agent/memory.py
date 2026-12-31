@@ -101,6 +101,13 @@ def reference(db, session_id, text, run_id=None):
         stmt = stmt.where(AgentRun.id == run_id)
     groups = families(text)
     for r in db.scalars(stmt.order_by(AgentRun.turn_no.desc(), AgentRun.created_at.desc()).limit(12)):
+        if (r.plan_json or {}).get("groups"):
+            from .task_state import subject
+            who = subject(text)
+            if not who:
+                return [], r.id
+            return next((b["items"] for b in r.reply_blocks or []
+                         if b.get("subject")==who and b["type"]=="product_cards"),[]),r.id
         products = next(
             (b.get("items", []) for b in r.reply_blocks or [] if b["type"] == "product_cards"), []
         )

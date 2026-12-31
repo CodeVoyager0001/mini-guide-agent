@@ -67,7 +67,11 @@ def call(
             trace.write("tool", "error", tool=name, error=type(exc).__name__)
             return _structured_error("tool_unavailable", "操作没有完成，请刷新后核对")
     cache_key = ""
-    if name in CACHEABLE:
+    live_stock = name == "search_products" and (
+        cache_params.get("requirements") or cache_params.get("negative")
+        or any(k=="size" for k,_ in cache_params.get("preferences") or [])
+    )
+    if name in CACHEABLE and not live_stock:
         if db is not None:
             from ..models import DataVersion
 

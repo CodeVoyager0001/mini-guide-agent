@@ -3,7 +3,7 @@
 import re
 from sqlalchemy import select
 from ..models import AgentRun
-from . import tools
+from . import tools, variants
 from .planner import extract_budget, pick_category
 
 RESET = r"重新推荐|新话题|不要参考|无痕|不记忆|重置条件|重新开始"
@@ -252,9 +252,31 @@ def resolve(q, prior, plan):
     category = category or prior.get("category") or plan.category_name
     if family:
         state["family"] = family
+    subtype = variants.subtype(family, q)
+    if not subtype and (not groups or (family and re.search(r"再|其他|便宜|同类", q))):
+        subtype = prior.get("subtype")
+    if subtype:
+        state["subtype"] = subtype
+    requirements = variants.requirements(q, prior.get("requirements"))
+    requested_color = requirements.get("color")
+    if requested_color in values and re.search(
+        r"(?:改为|换成|只要|改成)" + requested_color, q
+    ):
+        values.remove(requested_color)
+        if not values:
+            state.pop("negative", None)
+    if requirements.get("color") in values or re.search("不限颜色|颜色不限", q):
+        requirements.pop("color", None)
+    if re.search("不限颜色|颜色不限", q):
+        other = [v for v in values if not re.fullmatch(variants.COLORS, v)]
+        state.pop("negative", None)
+        if other:
+            state["negative"] = other
+    if requirements:
+        state["requirements"] = requirements
     if family == "鞋":
         kinds = tools.shoe_types(q)
-        if not groups:
+        if not groups or (not kinds and re.search("再|其他|便宜|同类", q)):
             kinds = prior.get("shoe_types", [])
         if kinds:
             state["shoe_types"] = kinds
@@ -263,10 +285,14 @@ def resolve(q, prior, plan):
     budget = extract_budget(q)
     if budget is None:
         match = re.search(r"(?:改成|换成|提高到|降到|预算改为)\s*(\d+(?:\.\d+)?)", q)
-        if match and not re.match(r"\s*(?:码|寸|GB|件|个)", q[match.end() :], re.I):
+        if match and not re.match(
+            r"\s*(?:码|英?寸|GB|TB|ML|毫升|件|个)", q[match.end() :], re.I
+        ):
             budget = float(match[1])
     if budget is None:
         budget = prior.get("budget")
+    if requirements and not re.search(r"元|块|预算|价格|以下|以内", q):
+        plan.budget = budget
     if re.search(NO_LIMIT, q):
         state["unlimited"] = True
         budget = None
@@ -279,3 +305,33 @@ def resolve(q, prior, plan):
     )
     plan.category_name = category
     return state
+
+
+SUBJECT = re.compile(
+    r"我自己|自己|给我(?!的)|我(?=要|想|买|的预算)|妈妈|爸爸|家人|孩子|朋友|同事|老婆|老公"
+)
+
+
+def subject(text):
+    match = SUBJECT.search(text)
+    if match:
+        return "自己" if match[0] in {"我自己", "自己", "给我", "我"} else match[0]
+
+
+def separate_requests(q):
+    """Only split explicit group requests. Avoid treating background as an order."""
+    if not re.search("分别|各自|各推荐|各选|每人", q):
+        return {}
+    requests = {}
+    current = None
+    for part in re.split(r"[，,。；;]|以及|和(?=给|我|妈妈|爸爸|同事|朋友|孩子)", q):
+        who = subject(part)
+        if who:
+            current = who
+        if current:
+            requests[current] = requests.get(current, "") + " " + part.strip()
+    if 2 <= len(requests) <= 4 and all(
+        len(tools.families(v)) == 1 for v in requests.values()
+    ):
+        return {who: part.strip() for who, part in requests.items()}
+    return {}

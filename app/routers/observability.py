@@ -1,6 +1,7 @@
 """Admin-only diagnostics and offline evaluation endpoints."""
 
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -84,6 +85,30 @@ def source(rid: str, mid: str, db: DB):
     )
     check(message, "原消息不存在", "not_found", 404)
     return {"message_id": mid, "turn_no": message.turn_no, "content": message.content}
+
+
+@router.get("/admin/agent/model-usage")
+def model_usage(db: DB, limit: int = 500):
+    """Bounded per-stage metrics. Missing usage or streaming is not zero."""
+    events = db.scalars(select(AgentTraceEvent)
+        .where(AgentTraceEvent.event_type=="token_usage")
+        .order_by(AgentTraceEvent.id.desc()).limit(max(1,min(limit,5000))))
+    groups = {}
+    for event in events:
+        groups.setdefault((event.stage,event.payload.get("model")),[]).append(event.payload)
+    output=[]
+    for (stage,model),rows in groups.items():
+        result={"stage":stage,"model":model,"calls":len(rows)}
+        for key in ("ttft_ms","duration_ms","prompt_tokens","completion_tokens","cached_tokens"):
+            values=sorted(row[key] for row in rows if isinstance(row.get(key),(int,float)))
+            result[key+"_samples"]=len(values)
+            if key.endswith("_ms"):
+                for percentile in (50,95):
+                    result[f"p{percentile}_{key}"]=values[math.ceil(len(values)*percentile/100)-1] if values else None
+            else:
+                result[key]=sum(values) if values else None
+        output.append(result)
+    return {"items":output}
 
 
 @router.get("/admin/vector/status")

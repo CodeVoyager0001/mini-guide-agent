@@ -6,7 +6,8 @@ from sqlalchemy import select
 
 from .. import commerce as shop
 from ..models import Review
-from . import memory, tool_gateway, tools
+from . import memory, tool_gateway, tools, variants
+from .. import catalog
 
 SKILLS = {
     "navigate_cart": ("cart", "打开购物车"),
@@ -105,6 +106,7 @@ def handle(db, run, text, trace, reference_id=None):
     if intent == "add_to_cart":
         if not actionable(text):
             return "如需加购，请确认具体商品。", [], []
+        chosen = None
         items, rid = memory.reference(db, run.session_id, text, reference_id)
         idx = memory.match_ordinal(text)
         if reference_id and not rid:
@@ -140,10 +142,25 @@ def handle(db, run, text, trace, reference_id=None):
             return "请指定要加入购物车的商品或推荐序号。", [], []
         match = re.search(r"(?:加购|加入购物车|加到购物车|要)\s*(\d+)\s*[件双个]", text)
         qty = int(match.group(1)) if match else 1
-        data = call("add_to_cart", lambda: shop.add(db, uid, product.id, qty))
+        sku_id = ""
+        requested = variants.requirements(text)
+        if chosen and chosen.get("color_unverified"):
+            return "配色尚未核实，请先在商品详情确认规格。", [], []
+        if chosen and chosen.get("matched_spec"):
+            sku_id = chosen["skuId"]
+            live = next((s for s in catalog.skus(db,product.id) if s.id == sku_id), None)
+            if (not live or live.stock<qty or live.name!=chosen["matched_spec"]
+                    or live.specs != chosen.get("matched_properties")
+                    or float(live.price)!=chosen["price"]
+                    or not variants.choose([live],requested,[],None)):
+                return "所选规格、库存或价格已变化，或与本次要求不符，请重新选择规格。", [], []
+        elif requested:
+            return "请先按指定规格重新推荐，或在商品详情选择后加购。", [], []
+        data = call("add_to_cart", lambda: shop.add(db, uid, product.id, qty,sku_id))
+        label = product.name + (" · "+chosen["matched_spec"] if sku_id else "")
         cart_block()
         return (
-            f"已加入购物车，{product.name} 共 {data['quantity']} 件。",
+            f"已加入购物车，{label} 共 {data['quantity']} 件。",
             blocks,
             ["查看购物车", "确认下单"],
         )

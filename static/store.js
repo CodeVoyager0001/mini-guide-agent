@@ -63,7 +63,7 @@ async function products(view, query = "", page = 1, category = "", budget = "") 
   view.append(controls);
 }
 
-async function detail(view, id) {
+async function detail(view, id, match = null) {
   const path = "/products/" + encodeURIComponent(id);
   const [product, variants, reviews] = await Promise.all([api(path), api(path + "/skus"), api(path + "/reviews")]);
   const box = line(product.name, elem("p","",product.description));
@@ -80,9 +80,19 @@ async function detail(view, id) {
     option.disabled = sku.stockQuantity < 1;
     options.add(option);
   }
+  if (match) {
+    const live = variants.items.find(s => s.skuId === match.skuId && s.stockQuantity > 0
+      && s.skuName === match.matched_spec && Number(s.price) === Number(match.price));
+    if (live) options.value = live.skuId;
+    else {
+      options.selectedIndex = -1;
+      box.append(elem("p", "", "推荐规格已变更，请重新确认价格和库存。"));
+    }
+  }
   if (variants.total) box.append(options);
   else box.append(elem("strong","","¥" + product.price + " · 剩 " + product.stock));
   const add = action("加入购物车", async () => {
+    if ((match || variants.total) && !options.value) throw new Error("请重新选择有货的规格");
     await post("/cart/items", {product_id:id, sku_id:options.value, quantity:1});
     await showPage("cart");
   });

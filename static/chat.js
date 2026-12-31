@@ -141,6 +141,7 @@ function renderCards(container, block) {
     if (target && pages[target]) container.append(action(block.action?.label || pages[target], () => showPage(target)));
     return;
   }
+  if (block.subject) container.appendChild(elem("h4", "", block.subject + "的推荐"));
   const grid = elem("div", "cards");
   for (const item of block.items || []) {
     const card = elem("div", "card");
@@ -151,7 +152,11 @@ function renderCards(container, block) {
     const meta = elem("div", "meta");
     meta.appendChild(elem("div", "", item.name));
     meta.appendChild(elem("div", "price", `¥${item.price}`));
-    meta.append(action("选择规格", () => showPage("detail", item.product_id)));
+    if (item.matched_spec) {
+      meta.appendChild(elem("div", "", item.matched_spec + " · 剩 " + item.stock + " 件"));
+    }
+    if (item.color_unverified) meta.appendChild(elem("div", "", "配色待确认"));
+    meta.append(action("选择规格", () => showPage("detail", item.product_id, item.matched_spec ? item : null)));
     card.appendChild(image);
     card.appendChild(meta);
     grid.appendChild(card);
