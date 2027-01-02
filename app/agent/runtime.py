@@ -4,6 +4,10 @@ import json
 import re
 import time
 from dataclasses import asdict
+from types import SimpleNamespace
+from .scheduler import Node, Result
+from . import scheduler, reflection, tool_policy
+from .loop_detector import LoopDetector
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -13,6 +17,7 @@ from .. import configcenter, prompts, redis_state, token_budget
 from ..db import new_id
 from ..models import (
     AgentTraceEvent,
+    DataVersion,
     ChatSession,
     Message,
     Product,
@@ -77,6 +82,12 @@ def check(run):
 
 def read(db, trace, intent, name, **params):
     check(trace.run)
+    try:
+        params = tool_schemas.validate(name, params, internal=True)
+    except tool_schemas.InvalidArguments as exc:
+        trace.failures.add(name)
+        trace.write("tool", "invalid_arguments", tool=name, reason=str(exc))
+        return {"error": {"code": "invalid_arguments"}}
     bind = db.get_bind()
     personalized = name == "search_products" and getattr(trace, "prefs", [])
     if personalized:
@@ -98,14 +109,20 @@ def read(db, trace, intent, name, **params):
         tool=name,
         args={k: v for k, v in params.items() if k not in ("file_path", "preferences")},
     )
+    cache_params = dict(params)
+    if personalized:
+        cache_params["_owner"] = trace.run.account_id
+    # Branches receive immutable catalog metadata from the owner. Avoid
+    # occupying a second SQL connection while waiting for the tool executor.
+    snapshot = getattr(trace, "snapshot", None)
+    if snapshot:
+        cache_params.update(snapshot)
     result = tool_gateway.call(
-        db=db,
+        db=None if snapshot else db,
         trace=trace,
         intent=intent,
         name=name,
-        cache_params={**params, "_owner": trace.run.account_id}
-        if personalized
-        else params,
+        cache_params=cache_params,
         runner=runner,
     )
     if result.ok:
@@ -144,6 +161,65 @@ def read(db, trace, intent, name, **params):
     )
     check(trace.run)
     return result.data
+
+
+class BranchTrace:
+    def __init__(self, run, prefs):
+        self.run = run
+        self.prefs = list(prefs)
+        self.failures = set()
+        self.events = []
+
+    @property
+    def seq(self):
+        return len(self.events)
+
+    def write(self, stage, event, **payload):
+        self.events.append((stage, event, payload))
+
+
+def dispatch(db, trace, intent, nodes):
+    """Run reads concurrently, then replay trace events on the owner thread."""
+    bind = db.get_bind().engine
+    version = db.get(DataVersion, "catalog")
+    snapshot = {"_scope": bind.url.database, "_ver": version.version if version else 0}
+    run = SimpleNamespace(id=trace.run.id, account_id=trace.run.account_id)
+
+    def execute(node, args):
+        branch = BranchTrace(run, node.preferences)
+        branch.snapshot = snapshot
+        with Session(bind=bind) as local:
+            data = read(local, branch, intent, node.tool, **args)
+        return Result(data, "tool_error" if branch.failures else "", branch.events)
+
+    results = scheduler.run(
+        nodes,
+        execute,
+        check=lambda: check(trace.run),
+        workers=min(6, configcenter.get_int("agent.parallelism", 4)),
+        timeout=configcenter.get_int("agent.dag_timeout_seconds", 30),
+    )
+    for node in nodes:
+        result = results[node.key]
+        offset = trace.seq
+        for stage, event, payload in result.events:
+            if payload.get("raw_seq"):
+                payload["raw_seq"] += offset
+            trace.write(stage, event, **payload)
+        if result.error and result.error != "no_input":
+            trace.failures.add(node.tool)
+        elif not result.error:
+            trace.failures.discard(node.tool)
+        trace.write(
+            "dag",
+            "node",
+            key=node.key,
+            tool=node.tool,
+            after=list(node.after),
+            status=result.error or "ok",
+            duration_ms=result.elapsed_ms,
+        )
+    return results
 
 
 def fit(system, question, history, evidence, trace, schemas=None):
@@ -268,58 +344,200 @@ def guide(db, trace, plan, q, history, category):
     items = []
     docs = []
 
-    def execute(name, args):
-        nonlocal items, docs
-        if name == "search_products":
-            params = dict(opts)
+    fc = mode == "fc" and llm.enabled()
+    learning = (
+        fc
+        and configcenter.get("agent.reflection_enabled", True)
+        and not trace.temporary
+        and not re.search("无痕|不记忆|不要参考", q)
+    )
+    scope = [
+        trace.task.get("family") or plan.category_name or "通用",
+        configcenter.get("ai.planner_model"),
+    ]
+    strategy = (
+        reflection.strategy(reflection.history(db, trace.run, scope))
+        if learning
+        else "baseline"
+    )
+    detector = LoopDetector(
+        window=max(3, min(64, configcenter.get_int("agent.loop_window", 8)))
+    )
+    prefs = tuple(getattr(trace, "prefs", ()))
+    last_search = None
+    attempted = set()
+    last_knowledge = None
+    reason = ""
+
+    def search_args(args):
+        params = dict(opts)
+        if strategy != "guarded":
             if (
                 budget is None
                 and not trace.task.get("unlimited")
-                and isinstance(args.get("budget"), (int, float))
-                and args["budget"] > 0
+                and args.get("budget") is not None
             ):
                 params["budget"] = args["budget"]
-            value = args.get("keywords")
-            if isinstance(value, list) and all(isinstance(w, str) for w in value):
-                params["keywords"] = params["keywords"] + value[:8]
-            if args.get("query") and isinstance(args["query"], str):
-                params["keywords"].append(args["query"][:100])
             if (
                 not params["category_name"]
-                and isinstance(args.get("category"), str)
+                and args.get("category")
                 and tools.families(q)
             ):
                 params["category_name"] = args["category"]
-            data = read(db, trace, kind, name, **params)
-            items = data.get("items", [])
-            return list(map(compact, items))
-        if name == "get_product":
-            pid = args.get("product_id")
-            match = next((item for item in items if pid == item["product_id"]), None)
-            if not match:
-                return {"error": "只能查询本轮检索到的商品"}
-            data = read(db, trace, kind, name, product_id=pid)
-            if data.get("product"):
-                # A product detail defaults to its cheapest SKU; keep the actual match.
-                if not match.get("matched_spec"):
-                    match.update(data["product"])
-                return compact(match)
-            return {"error": "商品不可用"}
-        if name == "search_knowledge":
-            data = read(
-                db,
-                trace,
-                kind,
-                name,
-                query=str(args.get("query") or q)[:500],
-                top_k=configcenter.get_int("rag.top_k", 3),
-            )
-            docs = data.get("items", [])
-            return list(map(compact, docs))
-        trace.write("policy", "deny", tool=name)
-        return {"error": "不允许此工具"}
+        params["keywords"] = list(
+            dict.fromkeys([*opts["keywords"], *args.get("keywords", [])])
+        )
+        if args.get("query"):
+            params["keywords"].append(args["query"][:100])
+        # An inferred rejection is only valid if the user also supplied it.
+        # The resolved state already contains all confirmed negatives.
+        return params
 
-    fc = mode == "fc" and llm.enabled()
+    def detail_args(data, pid=None):
+        rows = data.get("items", [])
+        if rows and pid is None:
+            pid = rows[0]["product_id"]
+        if pid and any(p["product_id"] == pid for p in rows):
+            return {"product_id": pid}
+        return None
+
+    def apply(node, result):
+        nonlocal items, docs
+        if result.error:
+            return []
+        if node.tool == "search_products":
+            rows = reflection.eligible(result.data.get("items", []), trace.task)
+            if rows or not items:
+                items = rows
+            return rows
+        if node.tool == "search_knowledge":
+            rows = result.data.get("items", [])
+            if rows or not docs:
+                docs = rows
+            return rows
+        product = result.data.get("product")
+        if product:
+            for item in items:
+                if item["product_id"] == product["product_id"]:
+                    if not item.get("matched_spec"):
+                        item.update(product)
+                    return [item]
+        return []
+
+    def batch(calls):
+        nonlocal last_search, last_knowledge, reason
+        nodes = []
+        errors = {}
+        seen = set()
+        stop = ""
+        search_key = None
+        for i, call in enumerate(calls):
+            key = str(i)
+            if (
+                not isinstance(call, dict)
+                or not isinstance(call.get("id"), str)
+                or not call["id"]
+                or call["id"] in seen
+            ):
+                raise ValueError("invalid_tool_call_id")
+            seen.add(call["id"])
+            function = call.get("function")
+            if (
+                call.get("type", "function") != "function"
+                or not isinstance(function, dict)
+                or not isinstance(function.get("name"), str)
+            ):
+                raise ValueError("invalid_tool_call")
+            name = function["name"]
+            trace.write("fc", "tool_call", name=name[:80])
+            if stop:
+                errors[key] = "loop_stopped"
+                continue
+            if not tool_policy.is_allowed(kind, name):
+                trace.write("policy", "deny", tool=name[:80])
+                errors[key] = "policy_denied"
+                reason = "policy_denied"
+                stop = detector.request(name, {"denied": True})
+                continue
+            try:
+                args = tool_schemas.validate(
+                    name, function.get("arguments"), encoded=True
+                )
+            except tool_schemas.InvalidArguments as exc:
+                trace.write("fc", "invalid_arguments", tool=name, reason=str(exc))
+                errors[key] = "invalid_arguments: " + str(exc)
+                reason = "invalid_arguments"
+                stop = detector.request(name, {"invalid": str(exc)})
+                continue
+            params = args
+            if name == "search_products":
+                params = search_args(args)
+            elif name == "search_knowledge":
+                params = {
+                    "query": args["query"],
+                    "top_k": min(
+                        args.get("top_k", 50), configcenter.get_int("rag.top_k", 3)
+                    ),
+                }
+            stop = detector.request(name, params)
+            if stop:
+                errors[key] = "loop_stopped"
+                continue
+            if name == "search_products":
+                last_search = params
+                attempted.add(token_budget.dump(params))
+                search_key = key
+                nodes.append(Node(key, name, params, preferences=prefs))
+            elif name == "search_knowledge":
+                last_knowledge = params
+                nodes.append(Node(key, name, params))
+            else:
+
+                def bind(inputs, parent=search_key, pid=args["product_id"]):
+                    return detail_args(
+                        inputs[parent] if parent else {"items": items}, pid
+                    )
+
+                nodes.append(
+                    Node(
+                        key,
+                        name,
+                        params,
+                        (search_key,) if search_key else (),
+                        bind=bind,
+                    )
+                )
+
+        results = dispatch(db, trace, kind, nodes) if nodes else {}
+        output = {}
+        for node in nodes:
+            result = results[node.key]
+            rows = apply(node, result)
+            if result.error:
+                errors[node.key] = result.error
+                reason = result.error
+            elif node.tool == "get_product":
+                output[node.key] = (
+                    compact(rows[0]) if rows else {"error": "product_unavailable"}
+                )
+            else:
+                output[node.key] = list(map(compact, rows))
+            stop = stop or detector.observe(node.tool, rows, result.error)
+        for i, call in enumerate(calls):
+            key = str(i)
+            data = {"error": errors[key]} if key in errors else output[key]
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": token_budget.tool_payload(data),
+                }
+            )
+        if stop:
+            reason = stop
+            trace.write("fc", "loop_detected", reason=stop, window=len(detector.calls))
+        return bool(stop)
+
     if fc:
         schemas = tool_schemas.schemas_for_intent(kind)
         remaining = min(6, max(1, configcenter.get_int("agent.max_steps", 2)))
@@ -335,6 +553,7 @@ def guide(db, trace, plan, q, history, category):
             if fitted.overflow or token_budget.count(
                 configcenter.get("ai.planner_model"), messages, schemas
             ) + token_budget.RESERVE > configcenter.get_int("context.max_tokens", 8000):
+                reason = "context_limit"
                 trace.write("fc", "context_limit", overflow=fitted.overflow or "tools")
                 break
             try:
@@ -346,36 +565,51 @@ def guide(db, trace, plan, q, history, category):
                 messages.append(
                     {"role": "assistant", "tool_calls": calls, "content": ""}
                 )
-                for call in calls:
-                    remaining -= 1
-                    function = call["function"]
-                    name = function["name"]
-                    args = function.get("arguments") or {}
-                    if isinstance(args, str):
-                        args = json.loads(args)
-                    if not isinstance(args, dict):
-                        args = {}
-                    trace.write("fc", "tool_call", name=name, args=args)
-                    data = execute(name, args)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": token_budget.tool_payload(data),
-                        }
-                    )
+                remaining -= len(calls)
+                if batch(calls):
+                    break
             except Canceled:
                 raise
             except Exception as exc:
+                reason = "model_error"
                 trace.write("fc", "llm_error", error=type(exc).__name__)
                 break
         trace.write("fc", "done", remaining=remaining)
-    if not items:
-        execute("search_products", {})
-    if not fc and items:
-        execute("get_product", {"product_id": items[0]["product_id"]})
-    if lookup and not docs:
-        execute("search_knowledge", {"query": q})
+    before = len(items)
+    nodes = []
+    # One bounded corrective pass, never repeat an unchanged empty search.
+    if not items and token_budget.dump(opts) not in attempted:
+        if fc and not reason:
+            reason = "overconstrained" if last_search is not None else "missing_search"
+        nodes.append(Node("products", "search_products", opts, preferences=prefs))
+        if not fc:
+            nodes.append(
+                Node(
+                    "detail",
+                    "get_product",
+                    {},
+                    ("products",),
+                    bind=lambda results: detail_args(results["products"]),
+                )
+            )
+    knowledge = {"query": q, "top_k": configcenter.get_int("rag.top_k", 3)}
+    if lookup and not docs and last_knowledge != knowledge:
+        nodes.append(Node("knowledge", "search_knowledge", knowledge))
+    if nodes:
+        results = dispatch(db, trace, kind, nodes)
+        for node in nodes:
+            apply(node, results[node.key])
+    if learning:
+        changed = last_search and any(
+            last_search.get(k) != opts.get(k) for k in ("budget", "category_name")
+        )
+        reflection.evaluate(
+            trace, scope, strategy, reason, before, len(items), bool(changed)
+        )
+    if items:
+        trace.failures.discard("search_products")
+    if docs:
+        trace.failures.discard("search_knowledge")
     if plan.guide_type == "compare" and len(items) > 1:
         system += "\n逐项比较需求、价格和取舍，给出选择依据。"
     return system, items, docs
@@ -386,6 +620,7 @@ def grouped_guide(db, run, trace):
     from .planner import decide_rules
 
     blocks, replies, states = [], [], {}
+    nodes = []
     for who, query in trace.groups.items():
         plan = decide_rules(query)
         old = trace.group_prior.get(who, {})
@@ -404,20 +639,25 @@ def grouped_guide(db, run, trace):
         trace.prefs = (
             long_memory.recall(db, run.account_id, query) if who == "自己" else []
         )
-        data = read(
-            db,
-            trace,
-            "guide",
-            "search_products",
-            query=query,
-            category_name=plan.category_name,
-            budget=plan.budget,
-            negative=state.get("negative", []),
-            resolved_negative=True,
-            requirements=state.get("requirements", {}),
-            subtype=state.get("subtype"),
-            limit=3,
+        nodes.append(
+            Node(
+                who,
+                "search_products",
+                dict(
+                    query=query,
+                    category_name=plan.category_name,
+                    budget=plan.budget,
+                    negative=state.get("negative", []),
+                    resolved_negative=True,
+                    requirements=state.get("requirements", {}),
+                    subtype=state.get("subtype"),
+                    limit=3,
+                ),
+                preferences=tuple(trace.prefs),
+            )
         )
+    for who, result in dispatch(db, trace, "guide", nodes).items():
+        data = result.data
         items = data.get("items", [])
         if items:
             blocks.append(
@@ -432,11 +672,7 @@ def grouped_guide(db, run, trace):
             if any(x.get("color_unverified") for x in items):
                 summary += "（配色待确认）"
         else:
-            summary = (
-                "查询暂时不可用"
-                if "search_products" in trace.failures
-                else "暂无符合条件的商品"
-            )
+            summary = "查询暂时不可用" if result.error else "暂无符合条件的商品"
         replies.append(f"{who}：{summary}")
     run.plan_json = {
         **run.plan_json,
@@ -472,14 +708,24 @@ def compose(db, run, trace, plan, message, attachments, history, reference_id):
             + "\n仅描述图片检索出的相似候选，不确认真实型号。"
         )
     elif plan.intent == "knowledge_qa":
-        docs = read(
-            db,
-            trace,
-            "knowledge_qa",
-            "search_knowledge",
-            query=q,
-            top_k=configcenter.get_int("rag.top_k", 3),
-        ).get("items", [])
+
+        def search(query):
+            return read(
+                db,
+                trace,
+                "knowledge_qa",
+                "search_knowledge",
+                query=query,
+                top_k=configcenter.get_int("rag.top_k", 3),
+            ).get("items", [])
+
+        if configcenter.get("agent.reflection_enabled", True):
+            trace.task = (
+                {"family": tools.families(q)[0][0]} if tools.families(q) else {}
+            )
+            docs = reflection.knowledge(db, trace, q, search)
+        else:
+            docs = search(q)
         system = prompts.get("knowledge_system")
     else:
         answer, blocks, follow = actions.handle(db, run, q, trace, reference_id)

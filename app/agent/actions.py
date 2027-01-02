@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from .. import commerce as shop
 from ..models import Review
-from . import memory, tool_gateway, tools, variants
+from . import memory, tool_gateway, tools, variants, tool_schemas
 from .. import catalog
 
 SKILLS = {
@@ -56,7 +56,13 @@ def handle(db, run, text, trace, reference_id=None):
     uid, intent = run.account_id, run.intent
     blocks = []
 
-    def call(name, fn):
+    def call(name, fn, **params):
+        try:
+            tool_schemas.validate(name,params,internal=True)
+        except tool_schemas.InvalidArguments as exc:
+            from ..errors import api_error
+            trace.write("tool","invalid_arguments",tool=name,reason=str(exc))
+            raise api_error(400,"invalid_arguments","请检查所选商品、规格和数量。") from exc
         trace.write("tool", "tool_call", tool=name)
         data = tool_gateway.call(
             db=db,
@@ -156,7 +162,7 @@ def handle(db, run, text, trace, reference_id=None):
                 return "所选规格、库存或价格已变化，或与本次要求不符，请重新选择规格。", [], []
         elif requested:
             return "请先按指定规格重新推荐，或在商品详情选择后加购。", [], []
-        data = call("add_to_cart", lambda: shop.add(db, uid, product.id, qty,sku_id))
+        data = call("add_to_cart", lambda: shop.add(db, uid, product.id, qty,sku_id),product_id=product.id,quantity=qty,sku_id=sku_id or None)
         label = product.name + (" · "+chosen["matched_spec"] if sku_id else "")
         cart_block()
         return (
@@ -176,7 +182,7 @@ def handle(db, run, text, trace, reference_id=None):
             if not row:
                 return "请指定购物车中的商品序号。", [skill("navigate_cart")], []
             if remove:
-                call("delete_cart_item", lambda: shop.edit(db, uid, row["cart_item_id"], remove=True))
+                call("delete_cart_item", lambda: shop.edit(db, uid, row["cart_item_id"], remove=True),item_id=row["cart_item_id"])
             else:
                 call(
                     "update_cart_item",
@@ -187,6 +193,8 @@ def handle(db, run, text, trace, reference_id=None):
                         int(quantity.group(1)) if quantity else None,
                         "取消" not in text if toggle else None,
                     ),
+                    item_id=row["cart_item_id"], quantity=int(quantity.group(1)) if quantity else None,
+                    selected="取消" not in text if toggle else None,
                 )
             current = cart_block()
             return (
@@ -214,7 +222,7 @@ def handle(db, run, text, trace, reference_id=None):
                 if not target:
                     return "请先在购物车勾选要结算的商品。", [skill("navigate_cart")], []
                 only = [target["cart_item_id"]]
-            data = call("checkout", lambda: shop.checkout(db, uid, run.id, only))
+            data = call("checkout", lambda: shop.checkout(db, uid, run.id, only),only=only)
             msg = f"已创建 {len(data)} 笔订单，请核对金额后模拟支付。"
         else:
             data = call("list_orders", lambda: shop.orders(db, uid))
@@ -239,9 +247,9 @@ def handle(db, run, text, trace, reference_id=None):
                 name = {"pay": "pay_order", "cancel": "cancel_order", "receive": "confirm_receipt"}[
                     action
                 ]
-                data = [call(name, lambda: shop.transition(db, chosen["order_id"], action, uid=uid))]
+                data = [call(name, lambda: shop.transition(db, chosen["order_id"], action, uid=uid),order_id=chosen["order_id"])]
             elif chosen:
-                data = call("get_order", lambda: shop.orders(db, uid, oid=chosen["order_id"]))
+                data = call("get_order", lambda: shop.orders(db, uid, oid=chosen["order_id"]),order_id=chosen["order_id"])
             states = {
                 "pending_payment": "待支付",
                 "pending_ship": "待发货",
@@ -278,7 +286,7 @@ def handle(db, run, text, trace, reference_id=None):
             row = pick(items, text, "coupon_id") if all("coupon_id" in x for x in items) else None
             if not row:
                 return "请先选择要领取的优惠券。", [skill("coupon_help")], []
-            call("claim_coupon", lambda: shop.claim(db, uid, row["coupon_id"]))
+            call("claim_coupon", lambda: shop.claim(db, uid, row["coupon_id"]),coupon_id=row["coupon_id"])
             return "已领取" + row["name"], [skill("coupon_help")], []
         return (
             "优惠券与活动："
@@ -292,7 +300,7 @@ def handle(db, run, text, trace, reference_id=None):
         if posted:
             oid, iid, stars, content = posted.groups()
             call(
-                "create_product_review", lambda: shop.review(db, uid, oid, iid, int(stars), content, [])
+                "create_product_review", lambda: shop.review(db, uid, oid, iid, int(stars), content, []),order_id=oid,item_id=iid,rating=int(stars),content=content
             )
             return "已发表评价。", [skill("navigate_orders")], []
         cards, _ = memory.reference(db, run.session_id, text)
@@ -305,7 +313,7 @@ def handle(db, run, text, trace, reference_id=None):
                 db.scalars(
                     select(Review).filter_by(product_id=product["product_id"], status="visible").limit(5)
                 )
-            ),
+            ),product_id=product["product_id"],
         )
         return "商品评价：" + ("，".join(r.content for r in reviews) or "暂无评价"), [], []
     return (

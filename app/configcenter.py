@@ -21,6 +21,10 @@ DEFAULTS: dict[str, tuple[object, str]] = {
     "ai.active_provider": ("primary", "模型端点 primary 或 alternate，密钥仅从环境变量读取"),
     "ai.planner_model": (settings.ai_small_model, "意图路由/规划模型（LLM 启用时生效）"),
     "ai.chat_model": (settings.ai_large_model, "回答生成模型（LLM 启用时生效）"),
+    "agent.parallelism": (4, "单轮只读工具最大并行数，1 至 6"),
+    "agent.dag_timeout_seconds": (30, "单批工具图总超时，最多 120 秒"),
+    "agent.loop_window": (8, "循环检测滑动窗口，3 至 64"),
+    "agent.reflection_enabled": (True, "根据同会话的检索修复结果调整后续 FC 约束"),
     "agent.max_steps": (2, "模型工具调用总数，上限 6"),
     "risk.blocked_terms": ("刷券,套现,绕过登录,优惠券漏洞", "风险关键词，逗号分隔"),
     "agent.followups_enabled": (True, "生成追问"),
@@ -93,7 +97,13 @@ def validated(key, value):
         raise ValueError(key)
     if type(default) is int and result <= 0:
         raise ValueError(key)
-    if key == "agent.max_steps" and result > 6:
+    if key=="agent.loop_window" and not 3<=result<=64:
+        raise ValueError(key)
+    if key=="agent.dag_timeout_seconds" and result>120:
+        raise ValueError(key)
+    if key in {"catalog.search_limit","rag.top_k"} and result>50:
+        raise ValueError(key)
+    if key in {"agent.max_steps","agent.parallelism"} and result > 6:
         raise ValueError(key)
     if isinstance(result, str) and len(result) > 4096:
         raise ValueError(key)

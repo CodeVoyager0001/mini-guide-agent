@@ -2,6 +2,7 @@
 
 import io
 import json
+from uuid import uuid4
 from datetime import timedelta
 
 import pytest
@@ -52,6 +53,12 @@ class Shop:
 @pytest.fixture()
 def shop(tmp_path, monkeypatch):
     engine = create_engine("sqlite:///" + str(tmp_path / "test.db"))
+    # Isolate the request window along with each temporary database.
+    namespace = uuid4().hex
+    allow_rate = main.redis_state.allow_rate
+    monkeypatch.setattr(
+        main.redis_state, "allow_rate", lambda key, limit: allow_rate(namespace + key, limit)
+    )
     previous = db.engine
     monkeypatch.setattr(db, "engine", engine)
     monkeypatch.setattr(main, "engine", engine)
@@ -700,3 +707,204 @@ def test_soft_size_and_current_color_override(shop):
     shop.send(sid,"不要白色")
     answer=shop.send(sid,"换成白色，41码")
     assert answer["blocks"][0]["items"][0]["price"]==110
+
+
+def mock_fc(monkeypatch, responses):
+    configcenter.set_value("agent.tool_mode", "fc")
+    configcenter.set_value("agent.max_steps", 6)
+    monkeypatch.setattr(llm, "enabled", lambda: True)
+    monkeypatch.setattr(
+        llm, "chat_json", lambda *a: {"intent": "guide", "guide_type": "product"}
+    )
+    monkeypatch.setattr(llm, "chat_stream", lambda *a: iter(["测试结果"]))
+
+    def respond(messages, schemas):
+        calls = responses.pop(0) if responses else []
+        return {
+            "tool_calls": [
+                {
+                    "id": f"t{len(messages)}_{i}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args},
+                }
+                for i, (name, args) in enumerate(calls)
+            ]
+        }
+
+    monkeypatch.setattr(llm, "chat_tools", respond)
+
+
+def run_events(shop, reply):
+    return shop.call(
+        "/admin/agent/runs/" + reply["run_id"] + "/trace", as_user="admin"
+    )["items"]
+
+
+def test_fc_cycle_stops_and_no_duplicate_fallback(shop, monkeypatch):
+    calls = [
+        [("search_products", "{}")],
+        [("search_knowledge", '{"query":"尺码"}')],
+    ] * 2
+    mock_fc(monkeypatch, calls)
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    answer = shop.send(sid, "推荐跑鞋")
+    events = run_events(shop, answer)
+    assert answer["blocks"][0]["items"]
+    assert any(
+        e["event_type"] == "loop_detected" and e["payload"]["reason"] == "cycle_2"
+        for e in events
+    )
+    assert len([e for e in events if e["stage"] == "dag"]) == 3
+    assert not any(e["event_type"] == "llm_error" for e in events)
+
+
+def test_fc_schema_feedback_and_permissions(shop, monkeypatch):
+    mock_fc(
+        monkeypatch,
+        [
+            [
+                ("search_products", '{"budget":false}'),
+                ("add_to_cart", '{"product_id":"abc"}'),
+                ("get_product", '{"product_id":"foreign"}'),
+            ],
+            [("search_products", "{}")],
+        ],
+    )
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    answer = shop.send(sid, "推荐一双跑鞋")
+    events = run_events(shop, answer)
+    assert any(e["event_type"] == "invalid_arguments" for e in events)
+    assert any(e["event_type"] == "deny" for e in events)
+    assert [
+        e["payload"]["tool"]
+        for e in events
+        if e["stage"] == "tool" and e["event_type"] == "tool_call"
+    ] == ["search_products"]
+    assert not shop.call("/cart")["items"]
+
+
+def test_reflection_learns_within_scope_and_probes(shop, monkeypatch):
+    calls = []
+    mock_fc(monkeypatch, calls)
+    sid = shop.call("/agent/sessions", {})["session_id"]
+
+    def turn(session):
+        calls.extend([[("search_products", '{"budget":1}')], []])
+        answer = shop.send(session, "推荐一双跑鞋")
+        assert answer["blocks"][0]["items"]
+        events = run_events(shop, answer)
+        return next(e["payload"] for e in events if e["event_type"] == "evaluation")
+
+    for _ in range(2):
+        summary = turn(sid)
+        assert (
+            summary["decision"] == "recovered"
+            and summary["before"] == 0
+            and summary["after"] > 0
+        )
+    assert turn(sid)["strategy"] == "guarded"
+    assert turn(sid)["decision"] == "keep"
+    assert turn(sid)["strategy"] == "probe"
+    other = shop.call("/agent/sessions", {})["session_id"]
+    assert turn(other)["strategy"] == "baseline"
+    configcenter.set_value("agent.reflection_enabled", False)
+    calls.extend([[("search_products", '{"budget":1}')], []])
+    assert not any(
+        e["stage"] == "reflection"
+        for e in run_events(shop, shop.send(sid, "推荐一双跑鞋"))
+    )
+
+
+def test_classic_dag_trace_and_dependency(shop):
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    reply = shop.send(sid, "推荐一双跑鞋并介绍尺码")
+    events = run_events(shop, reply)
+    nodes = {e["payload"]["key"]: e["payload"] for e in events if e["stage"] == "dag"}
+    assert nodes["detail"]["after"] == ["products"]
+    assert nodes["knowledge"]["after"] == nodes["products"]["after"] == []
+    for e in events:
+        if e["event_type"] == "tool_observation":
+            raw = shop.call(
+                "/admin/agent/runs/"
+                + reply["run_id"]
+                + "/observations/"
+                + str(e["payload"]["raw_seq"]),
+                as_user="admin",
+            )
+            assert raw["tool"] == e["payload"]["tool"]
+
+
+def test_knowledge_reflection_recovers_and_rolls_back(shop, monkeypatch):
+    from app.agent import runtime, tool_gateway
+
+    monkeypatch.setattr(tool_gateway.redis_state, "get_json", lambda key: None)
+    calls = []
+
+    def search(db, query, top_k):
+        calls.append(query)
+        if "质保" in query:
+            return [
+                {
+                    "title": "质保条款",
+                    "text": "质保期按订单为准",
+                    "score": 1,
+                    "chunk_id": "warranty",
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(runtime.retriever, "search", search)
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    for _ in range(2):
+        calls.clear()
+        answer = shop.send(sid, "保修多久")
+        assert "质保条款" in answer["content"]
+        assert calls == ["保修多久", "保修多久 质保"]
+    calls.clear()
+    shop.send(sid, "保修多久")
+    assert calls == ["保修多久 质保"]
+    monkeypatch.setattr(runtime.retriever, "search", lambda db, query, top_k: [])
+    events = run_events(shop, shop.send(sid, "保修多久"))
+    assert any(e["payload"].get("decision") == "rollback" for e in events)
+    events = run_events(shop, shop.send(sid, "保修多久"))
+    assert any(e["payload"].get("strategy") == "baseline" for e in events)
+
+
+def test_fc_real_parallel_reads_are_isolated(shop, monkeypatch):
+    from app.agent import runtime, tools, tool_gateway
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2)
+    sessions = []
+    monkeypatch.setattr(tool_gateway.redis_state, "get_json", lambda key: None)
+    original = tools.search_products
+
+    def products(db, **args):
+        sessions.append(db)
+        barrier.wait()
+        return original(db, **args)
+
+    def knowledge(db, **args):
+        sessions.append(db)
+        barrier.wait()
+        raise RuntimeError("knowledge offline")
+
+    monkeypatch.setattr(tools, "search_products", products)
+    monkeypatch.setattr(runtime.retriever, "search", knowledge)
+    mock_fc(
+        monkeypatch,
+        [[("search_products", "{}"), ("search_knowledge", '{"query":"尺码"}')], []],
+    )
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    reply = shop.send(sid, "推荐跑鞋")
+    assert len(sessions) == 2 and sessions[0] is not sessions[1]
+    assert reply["blocks"][0]["items"]
+    nodes = [e["payload"] for e in run_events(shop, reply) if e["stage"] == "dag"]
+    assert [n["status"] for n in nodes] == ["ok", "tool_error"]
+
+
+def test_write_validation_before_cart_side_effect(shop):
+    sid = shop.call("/agent/sessions", {})["session_id"]
+    shop.send(sid, "推荐跑鞋")
+    reply = shop.send(sid, "把第一件加入购物车1000件")
+    assert "请检查" in reply["content"] and not shop.call("/cart")["items"]
